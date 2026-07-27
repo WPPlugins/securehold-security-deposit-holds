@@ -17,6 +17,16 @@ class Securehold_Frontend_Manager {
             : 'woocommerce_review_order_before_payment';
         add_action( $hook, array( $this, 'display_checkout_message' ) );
 
+        // Cart & Checkout Blocks compatibility: woocommerce_review_order_before/after_payment
+        // are classic-template hooks and are never fired by the block-based checkout, so the
+        // notice above never appeared there. Confirmed wc_add_notice() does NOT surface on the
+        // block checkout either (known WooCommerce core limitation, see
+        // https://github.com/woocommerce/woocommerce/issues/50153) — the only documented,
+        // working extension point is a JS slot registered through ExperimentalOrderMeta, so we
+        // enqueue a small script that renders the same message via that slot, only when the
+        // Checkout page content actually uses the block (classic keeps its inline notice as-is).
+        add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_blocks_checkout_notice' ) );
+
         // Correct Stripe Elements locale for logged-in users on English checkouts.
         // See inline doc on force_stripe_elements_locale() for full explanation.
         add_filter( 'wc_stripe_upe_params', array( $this, 'force_stripe_elements_locale' ), 5 );
@@ -116,7 +126,85 @@ class Securehold_Frontend_Manager {
                 . " -->\n";
         }
     }
-    
+
+    /**
+     * Show the same checkout deposit notice on the Cart & Checkout Blocks
+     * checkout, via the official ExperimentalOrderMeta slot.
+     *
+     * display_checkout_message() is hooked on woocommerce_review_order_before/
+     * after_payment, both classic-template hooks the block-based checkout
+     * never fires, so the notice never appeared there. wc_add_notice() was
+     * tried too and confirmed NOT to surface on the block checkout either —
+     * this is a known WooCommerce core limitation
+     * (https://github.com/woocommerce/woocommerce/issues/50153). The only
+     * working extension point is the JS-based ExperimentalOrderMeta slot, so
+     * this enqueues a small script (assets/js/checkout-blocks-notice.js) that
+     * renders the same message through it — only when the Checkout page
+     * content actually uses the block, so a store still on the classic
+     * shortcode is completely unaffected and keeps its inline notice as-is.
+     *
+     * @since 3.4.3
+     */
+    public function enqueue_blocks_checkout_notice() {
+        if ( ! function_exists( 'is_checkout' ) || ! is_checkout() || is_wc_endpoint_url() ) {
+            return;
+        }
+
+        $checkout_page_id = function_exists( 'wc_get_page_id' ) ? wc_get_page_id( 'checkout' ) : 0;
+        if ( ! $checkout_page_id || ! function_exists( 'has_block' ) || ! has_block( 'woocommerce/checkout', $checkout_page_id ) ) {
+            return; // Classic checkout already shows the notice inline — nothing to do here.
+        }
+
+        if ( ! get_option( 'securehold_enable_checkout_message', true ) ) {
+            return;
+        }
+
+        $cart_data = $this->get_cart_hold_data();
+        if ( ! $cart_data['has_hold'] ) {
+            return;
+        }
+
+        $message = get_option( 'securehold_checkout_message', $this->get_default_checkout_message() );
+        if ( empty( $message ) ) {
+            return;
+        }
+
+        $message = $this->replace_message_variables( $message, $cart_data );
+        if ( ! empty( $cart_data['aggregation_mode'] ) && 'per_item_aggregated' === $cart_data['aggregation_mode'] ) {
+            $message .= ' ' . esc_html__( 'Calculated from items in your cart.', 'securehold-security-deposit-holds' );
+        }
+        $message = wp_kses_post( $message );
+
+        // Same 3-way palette as the classic notice (render_checkout_notice()) — kept in
+        // sync intentionally so the two checkout types read as the same message, not a
+        // different feature.
+        $colors = array(
+            'info'    => array( 'bg' => '#e3f2fd', 'border' => '#2196f3', 'text' => '#1565c0' ),
+            'warning' => array( 'bg' => '#fff3e0', 'border' => '#ff9800', 'text' => '#e65100' ),
+            'success' => array( 'bg' => '#e8f5e9', 'border' => '#4caf50', 'text' => '#2e7d32' ),
+        );
+        $style = get_option( 'securehold_checkout_message_style', 'info' );
+        $color = isset( $colors[ $style ] ) ? $colors[ $style ] : $colors['info'];
+
+        wp_enqueue_script(
+            'securehold-checkout-blocks-notice',
+            SECUREHOLD_PLUGIN_URL . 'assets/js/checkout-blocks-notice.js',
+            array( 'wp-element', 'wp-plugins', 'wc-blocks-checkout' ),
+            SECUREHOLD_VERSION,
+            true
+        );
+        wp_add_inline_script(
+            'securehold-checkout-blocks-notice',
+            'window.secureholdCheckoutNotice = ' . wp_json_encode( array(
+                'message' => $message,
+                'bg'      => $color['bg'],
+                'border'  => $color['border'],
+                'text'    => $color['text'],
+            ) ) . ';',
+            'before'
+        );
+    }
+
     /**
      * Get cart hold data — delegates to the Computation Service (single source of truth).
      *

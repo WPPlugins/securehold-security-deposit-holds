@@ -241,6 +241,10 @@ class Securehold_Deposit_Computation_Service {
      * @since 5.3.0
      */
     private static function compute_for_cart_priority_chain( $cart_items, $engine, $strategy_priority ) {
+        // Pass 1 & 2 (Product Rules, Category Rules) are premium (PRO Rule Engine).
+        // Skip them entirely when the Rule Engine is not active — even if legacy
+        // rule data still exists in the database (e.g. PRO deactivated).
+        if ( securehold_rule_engine_enabled() ) {
         // Pass 1: Product Rules.
         if ( 'v2' === $engine ) {
             $product_candidates = array();
@@ -383,6 +387,7 @@ class Securehold_Deposit_Computation_Service {
                 }
             }
         }
+        } // end securehold_rule_engine_enabled()
 
         // Pass 3: Global.
         $global_raw    = get_option( 'securehold_default_hold_amount', '300' );
@@ -426,70 +431,75 @@ class Securehold_Deposit_Computation_Service {
         $best_label  = '';
         $best_timing = '';
 
-        // Product rules.
-        foreach ( $cart_items as $cart_item ) {
-            $product_id = $cart_item['product_id'];
-            if ( get_post_meta( $product_id, '_securehold_enabled', true ) !== 'yes' ) {
-                continue;
-            }
-            $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
-            if ( empty( $product_timing ) ) {
-                continue;
-            }
-            $config = Securehold_Config_Resolver::resolve_for_product( $product_id );
-            $amount = self::extract_display_amount( $config );
-            $strat  = isset( $config['timing'] ) ? $config['timing'] : 'manual';
-            $prio   = isset( $strategy_priority[ $strat ] ) ? $strategy_priority[ $strat ] : 99;
-            $tp     = $type_priority['product_rule'];
-
-            if ( self::hdw_is_better( $amount, $prio, $tp, $product_id, $best_amount, $best_prio, $best_type, $best_id ) ) {
-                $best_amount = $amount;
-                $best_prio   = $prio;
-                $best_type   = $tp;
-                $best_id     = $product_id;
-                $best_source = 'product_rule';
-                $best_label  = isset( $config['source_label'] ) ? $config['source_label'] : '';
-                $best_timing = $strat;
-            }
-        }
-
-        // Category rules.
-        $all_category_rules = get_option( 'securehold_category_rules', array() );
-        if ( is_array( $all_category_rules ) && ! empty( $all_category_rules ) ) {
-            $seen_term_ids = array();
+        // Product/Category rules are premium (PRO Rule Engine). Skip collecting
+        // them entirely when the Rule Engine is not active — even if legacy rule
+        // data still exists in the database (e.g. PRO deactivated).
+        if ( securehold_rule_engine_enabled() ) {
+            // Product rules.
             foreach ( $cart_items as $cart_item ) {
                 $product_id = $cart_item['product_id'];
-                $terms      = wp_get_object_terms( $product_id, 'product_cat', array(
-                    'fields'  => 'ids',
-                    'orderby' => 'term_id',
-                    'order'   => 'ASC',
-                ) );
-                if ( is_wp_error( $terms ) || empty( $terms ) ) {
+                if ( get_post_meta( $product_id, '_securehold_enabled', true ) !== 'yes' ) {
                     continue;
                 }
-                foreach ( $terms as $tid ) {
-                    if ( isset( $seen_term_ids[ $tid ] ) ) {
-                        continue;
-                    }
-                    $seen_term_ids[ $tid ] = true;
-                    if ( ! isset( $all_category_rules[ $tid ] ) || empty( $all_category_rules[ $tid ]['capture_timing'] ) ) {
-                        continue;
-                    }
-                    $raw    = isset( $all_category_rules[ $tid ]['deposit_amount'] ) ? $all_category_rules[ $tid ]['deposit_amount'] : '';
-                    $amount = self::parse_amount_for_comparison( $raw );
-                    $strat  = $all_category_rules[ $tid ]['capture_timing'];
-                    $prio   = isset( $strategy_priority[ $strat ] ) ? $strategy_priority[ $strat ] : 99;
-                    $tp     = $type_priority['category_rule'];
+                $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
+                if ( empty( $product_timing ) ) {
+                    continue;
+                }
+                $config = Securehold_Config_Resolver::resolve_for_product( $product_id );
+                $amount = self::extract_display_amount( $config );
+                $strat  = isset( $config['timing'] ) ? $config['timing'] : 'manual';
+                $prio   = isset( $strategy_priority[ $strat ] ) ? $strategy_priority[ $strat ] : 99;
+                $tp     = $type_priority['product_rule'];
 
-                    if ( self::hdw_is_better( $amount, $prio, $tp, (int) $tid, $best_amount, $best_prio, $best_type, $best_id ) ) {
-                        $best_amount = $amount;
-                        $best_prio   = $prio;
-                        $best_type   = $tp;
-                        $best_id     = (int) $tid;
-                        $best_source = 'category_rule';
-                        $term        = get_term( $tid, 'product_cat' );
-                        $best_label  = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid;
-                        $best_timing = $strat;
+                if ( self::hdw_is_better( $amount, $prio, $tp, $product_id, $best_amount, $best_prio, $best_type, $best_id ) ) {
+                    $best_amount = $amount;
+                    $best_prio   = $prio;
+                    $best_type   = $tp;
+                    $best_id     = $product_id;
+                    $best_source = 'product_rule';
+                    $best_label  = isset( $config['source_label'] ) ? $config['source_label'] : '';
+                    $best_timing = $strat;
+                }
+            }
+
+            // Category rules.
+            $all_category_rules = get_option( 'securehold_category_rules', array() );
+            if ( is_array( $all_category_rules ) && ! empty( $all_category_rules ) ) {
+                $seen_term_ids = array();
+                foreach ( $cart_items as $cart_item ) {
+                    $product_id = $cart_item['product_id'];
+                    $terms      = wp_get_object_terms( $product_id, 'product_cat', array(
+                        'fields'  => 'ids',
+                        'orderby' => 'term_id',
+                        'order'   => 'ASC',
+                    ) );
+                    if ( is_wp_error( $terms ) || empty( $terms ) ) {
+                        continue;
+                    }
+                    foreach ( $terms as $tid ) {
+                        if ( isset( $seen_term_ids[ $tid ] ) ) {
+                            continue;
+                        }
+                        $seen_term_ids[ $tid ] = true;
+                        if ( ! isset( $all_category_rules[ $tid ] ) || empty( $all_category_rules[ $tid ]['capture_timing'] ) ) {
+                            continue;
+                        }
+                        $raw    = isset( $all_category_rules[ $tid ]['deposit_amount'] ) ? $all_category_rules[ $tid ]['deposit_amount'] : '';
+                        $amount = self::parse_amount_for_comparison( $raw );
+                        $strat  = $all_category_rules[ $tid ]['capture_timing'];
+                        $prio   = isset( $strategy_priority[ $strat ] ) ? $strategy_priority[ $strat ] : 99;
+                        $tp     = $type_priority['category_rule'];
+
+                        if ( self::hdw_is_better( $amount, $prio, $tp, (int) $tid, $best_amount, $best_prio, $best_type, $best_id ) ) {
+                            $best_amount = $amount;
+                            $best_prio   = $prio;
+                            $best_type   = $tp;
+                            $best_id     = (int) $tid;
+                            $best_source = 'category_rule';
+                            $term        = get_term( $tid, 'product_cat' );
+                            $best_label  = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid;
+                            $best_timing = $strat;
+                        }
                     }
                 }
             }
@@ -763,6 +773,13 @@ class Securehold_Deposit_Computation_Service {
 
         if ( ! class_exists( 'Securehold_Product_Settings' ) && defined( 'SECUREHOLD_PLUGIN_DIR' ) ) {
             require_once SECUREHOLD_PLUGIN_DIR . 'admin/class-securehold-wp-product-settings.php';
+        }
+
+        // Product Rule and Category Rule are premium (PRO Rule Engine) candidates.
+        // When the Rule Engine is not active, skip straight to Global — even if
+        // legacy rule data still exists in the database (e.g. PRO deactivated).
+        if ( ! securehold_rule_engine_enabled() ) {
+            return self::build_item_result_global( $order );
         }
 
         // ── V2 + Highest Deposit Wins: collect ALL candidates for this item ──

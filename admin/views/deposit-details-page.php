@@ -777,7 +777,8 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                                 <div class="sh-timeline-text">
                                     <?php echo esc_html( $evt['text'] ); ?>
                                     <?php if ( ! empty( $evt['amount'] ) ) : ?>
-                                        <span class="sh-timeline-amount"><?php echo esc_html( $evt['amount'] ); ?></span>
+                                        <?php /* $evt['amount'] already carries wp_kses_post( wc_price(...) ) HTML from where the event was built — esc_html() here previously double-escaped it, printing raw markup instead of a formatted price. */ ?>
+                                        <span class="sh-timeline-amount"><?php echo wp_kses_post( $evt['amount'] ); ?></span>
                                     <?php endif; ?>
                                 </div>
                                 <?php if ( ! empty( $evt['detail'] ) ) : ?>

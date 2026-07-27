@@ -18,9 +18,12 @@ class SecureHold_Woo {
         // NOTE: Hold creation hooks (woocommerce_order_status_processing, _completed,
         // _changed, woocommerce_payment_complete) are registered in class-securehold-wp-core.php
         // directly on the Scheduler. Do NOT duplicate them here.
-        add_filter('woocommerce_product_data_tabs', array($this, 'add_product_data_tab'));
-        add_action('woocommerce_product_data_panels', array($this, 'add_product_data_panel'));
-        add_action('woocommerce_process_product_meta', array($this, 'save_product_data'));
+        //
+        // Removed: legacy per-product "Security Deposit" WooCommerce tab (predates the
+        // Rule Engine). PRO owns per-product configuration via its own centralized
+        // Product Rules screen — it never hooks woocommerce_product_data_tabs/_panels.
+        // Existing _securehold_deposit_amount postmeta is untouched and still read by
+        // Securehold_Product_Settings::get_settings() (PRO UI + resolver).
         add_action('woocommerce_checkout_process', array($this, 'validate_checkout'));
         add_filter('woocommerce_email_classes', array($this, 'add_email_classes'));
         
@@ -61,41 +64,6 @@ class SecureHold_Woo {
             return ($order->get_total() * $percent) / 100;
         }
         return floatval($global_amount);
-    }
-    
-    public function add_product_data_tab($tabs) {
-        $tabs['securehold'] = array(
-            'label' => __('Security Deposit', 'securehold-security-deposit-holds'),
-            'target' => 'securehold_product_data',
-            'class'  => array('show_if_simple', 'show_if_variable'),
-        );
-        return $tabs;
-    }
-    
-    public function add_product_data_panel() {
-        global $post;
-        ?>
-        <div id="securehold_product_data" class="panel woocommerce_options_panel hidden">
-            <div class="options_group">
-                <?php
-                woocommerce_wp_text_input(array(
-                    'id' => '_securehold_deposit_amount',
-                    'label' => __('Deposit Amount', 'securehold-security-deposit-holds'),
-                    'description' => __('Enter amount (e.g. 150) or percentage (e.g. 50%). Leave empty to use global default.', 'securehold-security-deposit-holds'),
-                    'desc_tip' => true,
-                    'placeholder' => get_option('securehold_default_deposit_amount', '300')
-                ));
-                ?>
-            </div>
-        </div>
-        <?php
-    }
-    
-    public function save_product_data($post_id) {
-        if (isset($_POST['_securehold_deposit_amount'])) {
-            $amount = sanitize_text_field($_POST['_securehold_deposit_amount']);
-            update_post_meta($post_id, '_securehold_deposit_amount', $amount);
-        }
     }
     
     public function validate_checkout() { }

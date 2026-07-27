@@ -600,44 +600,10 @@ $has_active_filters = ( '' !== $search || '' !== $filter_status || '' !== $filte
     </div>
 </div>
 
-<!-- Capture Modal (unchanged) -->
-<div id="sh-capture-modal-overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:9999; justify-content:center; align-items:center;">
-    <div style="background:white; padding:2rem; border-radius:8px; width:400px; max-width:90%; box-shadow:0 10px 25px rgba(0,0,0,0.2);">
-        <h2 style="margin-top:0; color:#d97706;"><?php esc_html_e( 'Capture Security Deposit', 'securehold-security-deposit-holds' ); ?></h2>
-
-        <form id="sh-capture-form">
-            <input type="hidden" id="sh-capture-id" name="deposit_id">
-
-            <div style="margin-bottom:1rem; background:#f9fafb; padding:10px; border-radius:4px;">
-                <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
-                    <span><?php esc_html_e( 'Total Authorized:', 'securehold-security-deposit-holds' ); ?></span>
-                    <strong id="sh-capture-total-display"></strong>
-                </div>
-                <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
-                    <span><?php esc_html_e( 'Already Captured:', 'securehold-security-deposit-holds' ); ?></span>
-                    <strong id="sh-capture-captured-display"></strong>
-                </div>
-                <div style="display:flex; justify-content:space-between; color:#d97706;">
-                    <span><?php esc_html_e( 'Remaining:', 'securehold-security-deposit-holds' ); ?></span>
-                    <strong id="sh-capture-remaining-display"></strong>
-                </div>
-            </div>
-
-            <div style="margin-bottom:1.5rem;">
-                <label for="sh-capture-amount" style="display:block; font-weight:600; margin-bottom:0.5rem; color:#111;"><?php esc_html_e( 'Amount to Capture', 'securehold-security-deposit-holds' ); ?></label>
-                <div style="display:flex; align-items:center;">
-                    <span id="sh-capture-currency-symbol" style="background:#eee; padding:0.5rem 1rem; border:1px solid #ddd; border-right:none; border-radius:4px 0 0 4px; line-height: 1.5;">$</span>
-                    <input type="number" id="sh-capture-amount" step="0.01" min="0.50" required style="width:100%; border-radius:0 4px 4px 0;">
-                </div>
-            </div>
-
-            <div style="display:flex; justify-content:flex-end; gap:10px; border-top:1px solid #eee; padding-top:1rem;">
-                <button type="button" class="button" id="sh-capture-cancel"><?php esc_html_e( 'Cancel', 'securehold-security-deposit-holds' ); ?></button>
-                <button type="submit" class="button button-primary" id="sh-capture-submit" style="background:#d97706; border-color:#d97706;">
-                    <span class="dashicons dashicons-money" style="vertical-align:middle; margin-right:4px;"></span>
-                    <?php esc_html_e( 'Capture Now', 'securehold-security-deposit-holds' ); ?>
-                </button>
-            </div>
-        </form>
-    </div>
-</div>
+<?php
+/**
+ * Capture modal — shared markup, also used by the order-edit screen metabox.
+ * See Securehold_Admin::render_capture_modal().
+ */
+Securehold_Admin::render_capture_modal();
+?>

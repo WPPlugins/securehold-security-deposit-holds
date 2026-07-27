@@ -162,58 +162,64 @@ class Securehold_Config_Resolver {
     public static function resolve_for_product( $product_id ) {
         self::load_dependencies();
 
-        // Product Rule.
-        $product_enabled = get_post_meta( $product_id, '_securehold_enabled', true );
-        if ( $product_enabled === 'yes' ) {
-            $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
-            if ( ! empty( $product_timing ) ) {
-                $settings = Securehold_Product_Settings::get_settings( $product_id );
-                $product  = wc_get_product( $product_id );
-                $label    = $product ? $product->get_formatted_name() : '#' . $product_id;
-                $result   = self::build_result( 'product_rule', $product_id, $label, $settings, null );
-                $result['conflict_info'] = null;
-                $result['policy']        = 'priority_chain';
-                $result['explain']       = null;
-                return $result;
-            }
-        }
-
-        // Category Rule (may have multi-category conflict for a single product).
-        $all_rules = get_option( 'securehold_category_rules', array() );
-        if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
-            $terms = wp_get_object_terms( $product_id, 'product_cat', array(
-                'fields'  => 'ids',
-                'orderby' => 'term_id',
-                'order'   => 'ASC',
-            ) );
-
-            if ( ! is_wp_error( $terms ) && ! empty( $terms ) ) {
-                $candidates = array();
-                foreach ( $terms as $tid ) {
-                    if ( isset( $all_rules[ $tid ] ) && ! empty( $all_rules[ $tid ]['capture_timing'] ) ) {
-                        $term         = get_term( $tid, 'product_cat' );
-                        $candidates[] = array(
-                            'term_id'  => (int) $tid,
-                            'name'     => ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid,
-                            'settings' => $all_rules[ $tid ],
-                        );
-                    }
-                }
-
-                if ( count( $candidates ) === 1 ) {
-                    $c      = $candidates[0];
-                    $result = self::build_result( 'category_rule', $c['term_id'], $c['name'], $c['settings'], null );
+        // Product Rule and Category Rule are premium (PRO Rule Engine) candidates.
+        // When the Rule Engine is not active, skip straight to Global — even if
+        // legacy _securehold_enabled / _securehold_capture_timing / category rule
+        // data still exists in the database (e.g. PRO was deactivated).
+        if ( securehold_rule_engine_enabled() ) {
+            // Product Rule.
+            $product_enabled = get_post_meta( $product_id, '_securehold_enabled', true );
+            if ( $product_enabled === 'yes' ) {
+                $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
+                if ( ! empty( $product_timing ) ) {
+                    $settings = Securehold_Product_Settings::get_settings( $product_id );
+                    $product  = wc_get_product( $product_id );
+                    $label    = $product ? $product->get_formatted_name() : '#' . $product_id;
+                    $result   = self::build_result( 'product_rule', $product_id, $label, $settings, null );
                     $result['conflict_info'] = null;
                     $result['policy']        = 'priority_chain';
                     $result['explain']       = null;
                     return $result;
                 }
+            }
 
-                if ( count( $candidates ) > 1 ) {
-                    $result = self::resolve_category_conflicts( $candidates, null );
-                    $result['policy']  = 'priority_chain';
-                    $result['explain'] = null;
-                    return $result;
+            // Category Rule (may have multi-category conflict for a single product).
+            $all_rules = get_option( 'securehold_category_rules', array() );
+            if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
+                $terms = wp_get_object_terms( $product_id, 'product_cat', array(
+                    'fields'  => 'ids',
+                    'orderby' => 'term_id',
+                    'order'   => 'ASC',
+                ) );
+
+                if ( ! is_wp_error( $terms ) && ! empty( $terms ) ) {
+                    $candidates = array();
+                    foreach ( $terms as $tid ) {
+                        if ( isset( $all_rules[ $tid ] ) && ! empty( $all_rules[ $tid ]['capture_timing'] ) ) {
+                            $term         = get_term( $tid, 'product_cat' );
+                            $candidates[] = array(
+                                'term_id'  => (int) $tid,
+                                'name'     => ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid,
+                                'settings' => $all_rules[ $tid ],
+                            );
+                        }
+                    }
+
+                    if ( count( $candidates ) === 1 ) {
+                        $c      = $candidates[0];
+                        $result = self::build_result( 'category_rule', $c['term_id'], $c['name'], $c['settings'], null );
+                        $result['conflict_info'] = null;
+                        $result['policy']        = 'priority_chain';
+                        $result['explain']       = null;
+                        return $result;
+                    }
+
+                    if ( count( $candidates ) > 1 ) {
+                        $result = self::resolve_category_conflicts( $candidates, null );
+                        $result['policy']  = 'priority_chain';
+                        $result['explain'] = null;
+                        return $result;
+                    }
                 }
             }
         }
@@ -347,80 +353,85 @@ class Securehold_Config_Resolver {
     private static function collect_all_candidates( $items, $order ) {
         $candidates = array();
 
-        // ── Product Rule candidates ──
-        foreach ( $items as $item ) {
-            $pid = $item->get_product_id();
-            if ( get_post_meta( $pid, '_securehold_enabled', true ) !== 'yes' ) {
-                continue;
-            }
-            $product_timing = get_post_meta( $pid, '_securehold_capture_timing', true );
-            if ( empty( $product_timing ) ) {
-                continue;
-            }
-
-            $settings  = Securehold_Product_Settings::get_settings( $pid );
-            $product   = wc_get_product( $pid );
-            $label     = $product ? $product->get_formatted_name() : '#' . $pid;
-            $raw       = isset( $settings['deposit_amount'] ) ? $settings['deposit_amount'] : '';
-            $timing    = ! empty( $settings['capture_timing'] ) ? $settings['capture_timing'] : 'immediate';
-
-            $candidates[] = array(
-                'type'            => 'product_rule',
-                'id'              => (int) $pid,
-                'label'           => $label,
-                'settings'        => $settings,
-                'amount_resolved' => self::resolve_amount( $raw, $order ),
-                'amount_raw'      => $raw,
-                'timing'          => $timing,
-                'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
-                'type_prio'       => self::$type_priority['product_rule'],
-            );
-        }
-
-        // ── Category Rule candidates (deduplicated by term_id) ──
-        $all_rules = get_option( 'securehold_category_rules', array() );
-        if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
-            $seen_terms = array();
-
+        // Product Rule and Category Rule candidates are premium (PRO Rule Engine).
+        // Skip collecting them entirely when the Rule Engine is not active — even
+        // if legacy rule data still exists in the database (e.g. PRO deactivated).
+        if ( securehold_rule_engine_enabled() ) {
+            // ── Product Rule candidates ──
             foreach ( $items as $item ) {
-                $pid   = $item->get_product_id();
-                $terms = wp_get_object_terms( $pid, 'product_cat', array(
-                    'fields'  => 'ids',
-                    'orderby' => 'term_id',
-                    'order'   => 'ASC',
-                ) );
-
-                if ( is_wp_error( $terms ) || empty( $terms ) ) {
+                $pid = $item->get_product_id();
+                if ( get_post_meta( $pid, '_securehold_enabled', true ) !== 'yes' ) {
+                    continue;
+                }
+                $product_timing = get_post_meta( $pid, '_securehold_capture_timing', true );
+                if ( empty( $product_timing ) ) {
                     continue;
                 }
 
-                foreach ( $terms as $tid ) {
-                    if ( isset( $seen_terms[ $tid ] ) ) {
+                $settings  = Securehold_Product_Settings::get_settings( $pid );
+                $product   = wc_get_product( $pid );
+                $label     = $product ? $product->get_formatted_name() : '#' . $pid;
+                $raw       = isset( $settings['deposit_amount'] ) ? $settings['deposit_amount'] : '';
+                $timing    = ! empty( $settings['capture_timing'] ) ? $settings['capture_timing'] : 'immediate';
+
+                $candidates[] = array(
+                    'type'            => 'product_rule',
+                    'id'              => (int) $pid,
+                    'label'           => $label,
+                    'settings'        => $settings,
+                    'amount_resolved' => self::resolve_amount( $raw, $order ),
+                    'amount_raw'      => $raw,
+                    'timing'          => $timing,
+                    'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
+                    'type_prio'       => self::$type_priority['product_rule'],
+                );
+            }
+
+            // ── Category Rule candidates (deduplicated by term_id) ──
+            $all_rules = get_option( 'securehold_category_rules', array() );
+            if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
+                $seen_terms = array();
+
+                foreach ( $items as $item ) {
+                    $pid   = $item->get_product_id();
+                    $terms = wp_get_object_terms( $pid, 'product_cat', array(
+                        'fields'  => 'ids',
+                        'orderby' => 'term_id',
+                        'order'   => 'ASC',
+                    ) );
+
+                    if ( is_wp_error( $terms ) || empty( $terms ) ) {
                         continue;
                     }
-                    $seen_terms[ $tid ] = true;
 
-                    if ( ! isset( $all_rules[ $tid ] ) || empty( $all_rules[ $tid ]['capture_timing'] ) ) {
-                        continue;
+                    foreach ( $terms as $tid ) {
+                        if ( isset( $seen_terms[ $tid ] ) ) {
+                            continue;
+                        }
+                        $seen_terms[ $tid ] = true;
+
+                        if ( ! isset( $all_rules[ $tid ] ) || empty( $all_rules[ $tid ]['capture_timing'] ) ) {
+                            continue;
+                        }
+
+                        $settings = $all_rules[ $tid ];
+                        $term     = get_term( $tid, 'product_cat' );
+                        $name     = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid;
+                        $raw      = isset( $settings['deposit_amount'] ) ? $settings['deposit_amount'] : '';
+                        $timing   = ! empty( $settings['capture_timing'] ) ? $settings['capture_timing'] : 'manual';
+
+                        $candidates[] = array(
+                            'type'            => 'category_rule',
+                            'id'              => (int) $tid,
+                            'label'           => $name,
+                            'settings'        => $settings,
+                            'amount_resolved' => self::resolve_amount( $raw, $order ),
+                            'amount_raw'      => $raw,
+                            'timing'          => $timing,
+                            'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
+                            'type_prio'       => self::$type_priority['category_rule'],
+                        );
                     }
-
-                    $settings = $all_rules[ $tid ];
-                    $term     = get_term( $tid, 'product_cat' );
-                    $name     = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid;
-                    $raw      = isset( $settings['deposit_amount'] ) ? $settings['deposit_amount'] : '';
-                    $timing   = ! empty( $settings['capture_timing'] ) ? $settings['capture_timing'] : 'manual';
-
-                    $candidates[] = array(
-                        'type'            => 'category_rule',
-                        'id'              => (int) $tid,
-                        'label'           => $name,
-                        'settings'        => $settings,
-                        'amount_resolved' => self::resolve_amount( $raw, $order ),
-                        'amount_raw'      => $raw,
-                        'timing'          => $timing,
-                        'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
-                        'type_prio'       => self::$type_priority['category_rule'],
-                    );
                 }
             }
         }

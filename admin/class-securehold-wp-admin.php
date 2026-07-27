@@ -17,6 +17,7 @@ class Securehold_Admin
         add_action('admin_enqueue_scripts', array($this, 'enqueue_admin_assets'));
         add_action('admin_footer', array($this, 'render_setup_modal'));
         add_action('admin_footer', array($this, 'render_deactivation_modal'));
+        add_action('admin_footer', array($this, 'render_capture_modal_for_order_screen'));
         // AJAX Handlers
         add_action('wp_ajax_securehold_modal_action', array($this, 'handle_modal_action'));
         add_action('wp_ajax_securehold_deactivation_feedback', array($this, 'handle_deactivation_feedback'));
@@ -782,6 +783,99 @@ class Securehold_Admin
             </div>
         </div>
         <?php 
+    }
+    /**
+     * Render the shared "Capture Security Deposit" modal markup.
+     *
+     * The .sh-btn-capture click handler (assets/js/admin.js) targets
+     * #sh-capture-modal-overlay by ID. That markup used to live only in
+     * admin/views/deposits-page.php, so the Capture button rendered by
+     * render_order_metabox() on the order edit screen had no modal to open —
+     * clicking it silently did nothing. Extracted here so both screens can
+     * render the same modal once.
+     *
+     * @since 3.4.3
+     */
+    public static function render_capture_modal()
+    {
+        ?>
+        <div id="sh-capture-modal-overlay" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); z-index:9999; justify-content:center; align-items:center;">
+            <div style="background:white; padding:2rem; border-radius:8px; width:400px; max-width:90%; box-shadow:0 10px 25px rgba(0,0,0,0.2);">
+                <h2 style="margin-top:0; color:#d97706;"><?php 
+        esc_html_e('Capture Security Deposit', 'securehold-security-deposit-holds');
+        ?></h2>
+
+                <form id="sh-capture-form">
+                    <input type="hidden" id="sh-capture-id" name="deposit_id">
+
+                    <div style="margin-bottom:1rem; background:#f9fafb; padding:10px; border-radius:4px;">
+                        <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
+                            <span><?php 
+        esc_html_e('Total Authorized:', 'securehold-security-deposit-holds');
+        ?></span>
+                            <strong id="sh-capture-total-display"></strong>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; margin-bottom:5px;">
+                            <span><?php 
+        esc_html_e('Already Captured:', 'securehold-security-deposit-holds');
+        ?></span>
+                            <strong id="sh-capture-captured-display"></strong>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; color:#d97706;">
+                            <span><?php 
+        esc_html_e('Remaining:', 'securehold-security-deposit-holds');
+        ?></span>
+                            <strong id="sh-capture-remaining-display"></strong>
+                        </div>
+                    </div>
+
+                    <div style="margin-bottom:1.5rem;">
+                        <label for="sh-capture-amount" style="display:block; font-weight:600; margin-bottom:0.5rem; color:#111;"><?php 
+        esc_html_e('Amount to Capture', 'securehold-security-deposit-holds');
+        ?></label>
+                        <div style="display:flex; align-items:center;">
+                            <span id="sh-capture-currency-symbol" style="background:#eee; padding:0.5rem 1rem; border:1px solid #ddd; border-right:none; border-radius:4px 0 0 4px; line-height: 1.5;">$</span>
+                            <input type="number" id="sh-capture-amount" step="0.01" min="0.50" required style="width:100%; border-radius:0 4px 4px 0;">
+                        </div>
+                    </div>
+
+                    <div style="display:flex; justify-content:flex-end; gap:10px; border-top:1px solid #eee; padding-top:1rem;">
+                        <button type="button" class="button" id="sh-capture-cancel"><?php 
+        esc_html_e('Cancel', 'securehold-security-deposit-holds');
+        ?></button>
+                        <button type="submit" class="button button-primary" id="sh-capture-submit" style="background:#d97706; border-color:#d97706;">
+                            <span class="dashicons dashicons-money" style="vertical-align:middle; margin-right:4px;"></span>
+                            <?php 
+        esc_html_e('Capture Now', 'securehold-security-deposit-holds');
+        ?>
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+        <?php 
+    }
+    /**
+     * Print the shared capture modal in the footer of order-edit screens.
+     *
+     * The deposits list page (admin/views/deposits-page.php) already prints
+     * its own copy inline, so this is scoped to order screens only —
+     * reuses the exact screen check from ensure_metabox_visible() to avoid
+     * printing the modal twice on any screen.
+     *
+     * @since 3.4.3
+     */
+    public function render_capture_modal_for_order_screen()
+    {
+        $screen = get_current_screen();
+        if (!$screen) {
+            return;
+        }
+        $is_order_screen = $screen->id === 'shop_order' || $screen->id === 'woocommerce_page_wc-orders' || $screen->id === 'post-shop_order';
+        if (!$is_order_screen) {
+            return;
+        }
+        self::render_capture_modal();
     }
     /**
      * Handle metabox actions (Create Hold Now button)
@@ -1675,20 +1769,22 @@ class Securehold_Admin
     }
     public function enqueue_admin_assets($hook)
     {
-        // ── Metabox confirm: WooCommerce order edit pages (classic + HPOS) ──
+        // ── Detect WooCommerce order edit pages (classic + HPOS) ──
+        // Used below to load admin.js (the metabox capture/release handlers) on these screens.
         $screen = \function_exists('SecureHoldWP\Vendor\get_current_screen') ? get_current_screen() : null;
         $is_classic_order = $hook === 'post.php' && $screen && $screen->post_type === 'shop_order';
         $is_hpos_order = $hook === 'woocommerce_page_wc-orders';
-        if ($is_classic_order || $is_hpos_order) {
-            wp_enqueue_script('securehold-admin-metabox', \SECUREHOLD_PLUGIN_URL . 'assets/js/admin-metabox.js', array('jquery'), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/js/admin-metabox.js') ?: \SECUREHOLD_VERSION, \true);
-        }
         // ── Dashboard: setup configuration notice dismiss handler ──
         // show_configuration_notice() renders the prompt on the dashboard only.
         // This static script handles its dismiss button (no inline script).
         if ($hook === 'index.php') {
             wp_enqueue_script('securehold-admin-config-notice', \SECUREHOLD_PLUGIN_URL . 'assets/js/admin-config-notice.js', array('jquery'), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/js/admin-config-notice.js') ?: \SECUREHOLD_VERSION, \true);
         }
-        if (\strpos($hook, 'securehold') === \false && $hook !== 'plugins.php') {
+        // Order edit screens (classic + HPOS) need admin.js: it's what actually
+        // handles .sh-btn-capture / .sh-btn-release clicks (opens the capture modal,
+        // fires the release AJAX call) for the metabox rendered by render_order_metabox().
+        // Without this, the metabox's buttons render but do nothing when clicked.
+        if (\strpos($hook, 'securehold') === \false && $hook !== 'plugins.php' && !$is_classic_order && !$is_hpos_order) {
             return;
         }
         wp_enqueue_script('selectWoo');
