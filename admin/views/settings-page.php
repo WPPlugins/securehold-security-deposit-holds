@@ -12,15 +12,8 @@ if (!class_exists('Securehold_Product_Settings')) {
     }
 }
 
-// Helper: returns true when $value starts with one of the allowed $prefixes.
-function securehold_validate_stripe_key( $value, array $prefixes ) {
-    foreach ( $prefixes as $prefix ) {
-        if ( strncmp( $value, $prefix, strlen( $prefix ) ) === 0 ) {
-            return true;
-        }
-    }
-    return false;
-}
+// securehold_validate_stripe_key() now lives in includes/helpers.php so the
+// Setup Wizard validates against the same rules as this page.
 
 // SAVE SETTINGS HANDLER
 if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['securehold_settings_nonce'])), 'securehold_save_settings')) {

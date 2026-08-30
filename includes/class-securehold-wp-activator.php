@@ -25,6 +25,11 @@ class Securehold_Activator {
     private static function schedule_cron() {
         require_once SECUREHOLD_PLUGIN_DIR . 'includes/cron/class-securehold-wp-scheduler.php';
         Securehold_Scheduler::schedule_auto_release_cron();
+
+        // Log maintenance is not tied to any feature toggle: the table grows
+        // whatever the store has switched on.
+        require_once SECUREHOLD_PLUGIN_DIR . 'includes/cron/class-securehold-wp-log-retention.php';
+        Securehold_Log_Retention::schedule();
     }
 
     private static function set_defaults() {

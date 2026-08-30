@@ -73,13 +73,11 @@ class SecureHold_Woo {
             return $email_classes;
         }
 
-        // ── Debug: confirm filter callback fired (WP_DEBUG only) ─────────
-        if ( defined( 'WP_DEBUG' ) && WP_DEBUG && function_exists( 'securehold_log' ) ) {
-            securehold_log( 'add_email_classes: woocommerce_email_classes filter fired', array(
-                'wc_email_class_exists' => class_exists( 'WC_Email' ),
-                'keys_before'           => array_keys( $email_classes ),
-            ), 'debug' );
-        }
+        // Two wiring confirmations used to be logged per call — on entry and
+        // after injection — every time WooCommerce built its email list. They
+        // recorded normal behaviour, and the outcome is visible directly in
+        // WooCommerce > Settings > Emails. The failure branches below still log,
+        // as errors, because those are real anomalies.
 
         // Ensure the Securehold_Emails template/manager class is available.
         $manager_path = SECUREHOLD_PLUGIN_DIR . 'admin/class-securehold-wp-emails.php';
@@ -132,20 +130,6 @@ class SecureHold_Woo {
                     ), 'error' );
                 }
             }
-        }
-
-        // ── Debug: confirm our emails were injected (WP_DEBUG only) ──────
-        if ( defined( 'WP_DEBUG' ) && WP_DEBUG && function_exists( 'securehold_log' ) ) {
-            $injected_ids = array();
-            foreach ( $email_classes as $key => $obj ) {
-                if ( $obj instanceof WC_Email ) {
-                    $injected_ids[ $key ] = $obj->id;
-                }
-            }
-            securehold_log( 'add_email_classes: injection complete', array(
-                'keys_after'  => array_keys( $email_classes ),
-                'id_map'      => $injected_ids,
-            ), 'debug' );
         }
 
         return $email_classes;
