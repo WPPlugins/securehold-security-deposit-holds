@@ -39,7 +39,7 @@ class Securehold_Setup_Wizard
     {
         $setup_completed = get_option('securehold_setup_completed', \false);
         if (!$setup_completed && current_user_can('manage_woocommerce')) {
-            $screen = get_current_screen();
+            $screen = \get_current_screen();
             if ($screen && $screen->id !== 'admin_page_securehold-setup-wizard') {
                 ?>
                 <div class="notice notice-info is-dismissible">

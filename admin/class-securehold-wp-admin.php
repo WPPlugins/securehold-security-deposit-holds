@@ -211,7 +211,7 @@ class Securehold_Admin
      */
     public function ensure_metabox_visible()
     {
-        $screen = get_current_screen();
+        $screen = \get_current_screen();
         if (!$screen) {
             return;
         }
@@ -867,7 +867,7 @@ class Securehold_Admin
      */
     public function render_capture_modal_for_order_screen()
     {
-        $screen = get_current_screen();
+        $screen = \get_current_screen();
         if (!$screen) {
             return;
         }
@@ -1779,7 +1779,7 @@ class Securehold_Admin
     }
     public function show_configuration_notice()
     {
-        $screen = get_current_screen();
+        $screen = \get_current_screen();
         if (!$screen || $screen->id !== 'dashboard') {
             return;
         }
@@ -1860,7 +1860,7 @@ class Securehold_Admin
     {
         // ── Detect WooCommerce order edit pages (classic + HPOS) ──
         // Used below to load admin.js (the metabox capture/release handlers) on these screens.
-        $screen = \function_exists('SecureHoldWP\Vendor\get_current_screen') ? get_current_screen() : null;
+        $screen = \function_exists('get_current_screen') ? \get_current_screen() : null;
         $is_classic_order = $hook === 'post.php' && $screen && $screen->post_type === 'shop_order';
         $is_hpos_order = $hook === 'woocommerce_page_wc-orders';
         // ── Dashboard: setup configuration notice dismiss handler ──
@@ -2113,7 +2113,7 @@ class Securehold_Admin
     }
     public function render_setup_modal()
     {
-        $screen = get_current_screen();
+        $screen = \get_current_screen();
         if (!$screen || \strpos($screen->id, 'securehold') === \false) {
             return;
         }
@@ -2124,7 +2124,7 @@ class Securehold_Admin
     }
     public function render_deactivation_modal()
     {
-        $screen = get_current_screen();
+        $screen = \get_current_screen();
         if ($screen && $screen->id === 'plugins') {
             require_once \SECUREHOLD_PLUGIN_DIR . 'admin/views/modal-deactivation.php';
         }
@@ -2754,10 +2754,10 @@ class Securehold_Admin
      */
     private static function observed_sfu_injection_layers()
     {
-        if (!\function_exists('SecureHoldWP\Vendor\wc_get_orders')) {
+        if (!\function_exists('wc_get_orders') && !\function_exists('SecureHoldWP\Vendor\wc_get_orders')) {
             return array();
         }
-        $order_ids = wc_get_orders(array('limit' => 20, 'orderby' => 'date', 'order' => 'DESC', 'return' => 'ids', 'status' => array('wc-processing', 'wc-completed', 'wc-on-hold', 'wc-refunded')));
+        $order_ids = \wc_get_orders(array('limit' => 20, 'orderby' => 'date', 'order' => 'DESC', 'return' => 'ids', 'status' => array('wc-processing', 'wc-completed', 'wc-on-hold', 'wc-refunded')));
         if (empty($order_ids) || !\is_array($order_ids)) {
             return array();
         }

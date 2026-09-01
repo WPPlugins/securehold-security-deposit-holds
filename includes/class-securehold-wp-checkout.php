@@ -460,7 +460,7 @@ class Securehold_Checkout
             // the order-pay page or a flow we have not mapped. Logged once per
             // request, and only for the undetermined case — a checkout without a
             // deposit is ordinary and must stay silent.
-            \securehold_log('[Layer2] No cart context for this checkout; injecting as before', array('is_ajax' => \function_exists('SecureHoldWP\Vendor\wp_doing_ajax') ? wp_doing_ajax() : \false, 'is_rest' => \defined('REST_REQUEST') && \REST_REQUEST), 'warning');
+            \securehold_log('[Layer2] No cart context for this checkout; injecting as before', array('is_ajax' => \function_exists('wp_doing_ajax') ? \wp_doing_ajax() : \false, 'is_rest' => \defined('REST_REQUEST') && \REST_REQUEST), 'warning');
         }
         return $this->sfu_gate_answer;
     }

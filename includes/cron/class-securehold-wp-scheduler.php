@@ -1182,6 +1182,11 @@ class Securehold_Scheduler {
             }
         }
 
+        // One reading of the clock for the whole operation. Two calls a few
+        // milliseconds apart would have the insert and the update branches
+        // disagree about the same authorization.
+        $authorized_at = current_time('mysql');
+
         $hold_data = array(
             'order_id' => $order_id,
             'customer_id' => $customer_id,
@@ -1191,7 +1196,10 @@ class Securehold_Scheduler {
             'captured_amount' => 0,
             'currency' => $currency,
             'status' => 'authorized',
-            'created_at' => current_time('mysql')
+            // The database layer will not date an authorization on its own; the
+            // caller that watched Stripe approve it is the one that knows.
+            'authorized_at' => $authorized_at,
+            'created_at' => $authorized_at
         );
 
         if (class_exists('SecureHold_DB')) {
@@ -1206,7 +1214,7 @@ class Securehold_Scheduler {
                     'captured_amount'   => 0,
                     'currency'          => $currency,
                     'status'            => 'authorized',
-                    'authorized_at'     => current_time('mysql'),
+                    'authorized_at'     => $authorized_at,
                     'notes'             => '',
                 ));
             } else {

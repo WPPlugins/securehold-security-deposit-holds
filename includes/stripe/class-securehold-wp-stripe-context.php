@@ -373,10 +373,10 @@ class Securehold_Stripe_Context
      */
     protected function get_recent_wc_intents()
     {
-        if (!\function_exists('SecureHoldWP\Vendor\wc_get_orders')) {
+        if (!\function_exists('wc_get_orders') && !\function_exists('SecureHoldWP\Vendor\wc_get_orders')) {
             return array();
         }
-        $order_ids = wc_get_orders(array('limit' => self::PROBE_SCAN_LIMIT, 'orderby' => 'date', 'order' => 'DESC', 'return' => 'ids', 'status' => array('wc-processing', 'wc-completed', 'wc-on-hold', 'wc-refunded')));
+        $order_ids = \wc_get_orders(array('limit' => self::PROBE_SCAN_LIMIT, 'orderby' => 'date', 'order' => 'DESC', 'return' => 'ids', 'status' => array('wc-processing', 'wc-completed', 'wc-on-hold', 'wc-refunded')));
         if (empty($order_ids) || !\is_array($order_ids)) {
             return array();
         }

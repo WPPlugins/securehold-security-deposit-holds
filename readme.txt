@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 3.4.4
+Stable tag: 3.4.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -226,6 +226,13 @@ This plugin connects to the Stripe API to create and manage payment authorizatio
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.4.5 =
+
+* Fix: the date a deposit was authorized is now recorded. It was left empty on deposits created directly, so the Deposit Details timeline skipped its authorization entry and exports showed no date.
+* Fix: a deposit authorized by a Stripe webhook is given its expiry date again. Without it, automatic release had no deadline to work from.
+* Fix: the Capture and Release buttons in the order screen metabox work again on sites still using the classic WooCommerce order storage. The buttons were shown but nothing happened when clicked; sites on High-Performance Order Storage were not affected.
+* Fix: several checks used by the diagnostics and by Health Check reported nothing at all, and now report again.
 
 = 3.4.4 =
 

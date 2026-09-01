@@ -89,6 +89,21 @@ class Securehold_Hold_State {
             $fields['released_at'] = $stamp;
         }
 
+        // Routing the authorization webhook through this helper dropped two
+        // writes the old handler did itself: authorized_at, and the expiry the
+        // auto-release cron reads. Both are restored here, and both are written
+        // once. A replayed webhook must never push an existing deadline further
+        // out — that would keep a hold alive past the window the customer was
+        // told about.
+        if ( $to === 'authorized' ) {
+            if ( empty( $hold->authorized_at ) ) {
+                $fields['authorized_at'] = $stamp;
+            }
+            if ( empty( $hold->expires_at ) && class_exists( 'SecureHold_DB' ) ) {
+                $fields['expires_at'] = SecureHold_DB::authorization_expiry();
+            }
+        }
+
         // Partial captures may grow the amount; they may never shrink it.
         if ( isset( $context['captured_amount'] ) ) {
             $amount = (float) $context['captured_amount'];

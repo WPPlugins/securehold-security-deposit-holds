@@ -41,7 +41,12 @@ class Securehold_Webhook
         $intent = $event->data->object;
         switch ($event->type) {
             case 'payment_intent.amount_capturable_updated':
-                $this->handle_authorization($intent);
+                // The moment the funds actually became capturable, which is the
+                // authorization itself. The intent's own created is when it was
+                // opened — the same second for a hold confirmed in one call, but
+                // not when confirmation comes later, after a 3DS challenge or a
+                // scheduled strategy.
+                $this->handle_authorization($intent, isset($event->created) ? (int) $event->created : null);
                 break;
             case 'payment_intent.succeeded':
                 // The event's own moment, not the intent's. A deposit's intent
@@ -73,14 +78,14 @@ class Securehold_Webhook
         $table = $wpdb->prefix . 'securehold_holds';
         return $wpdb->get_row($wpdb->prepare("SELECT * FROM {$table} WHERE intent_id = %s", $intent_id));
     }
-    private function handle_authorization($intent)
+    private function handle_authorization($intent, $event_created = null)
     {
         $hold = $this->find_securehold_hold($intent->id);
         if (!$hold) {
             // Not a SecureHold PI — ignore silently (likely a checkout PI)
             return;
         }
-        $r = \Securehold_Hold_State::transition($hold, 'authorized', array('occurred_at' => isset($intent->created) ? (int) $intent->created : null, 'source' => 'webhook'));
+        $r = \Securehold_Hold_State::transition($hold, 'authorized', array('occurred_at' => $event_created, 'source' => 'webhook'));
         if (!$r['applied']) {
             return;
         }
