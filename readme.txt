@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 3.4.5
+Stable tag: 3.4.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -226,6 +226,10 @@ This plugin connects to the Stripe API to create and manage payment authorizatio
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.4.6 =
+
+* Fix: Improved the alignment of the manual hold action button in the WooCommerce order metabox.
 
 = 3.4.5 =
 

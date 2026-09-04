@@ -644,8 +644,8 @@ class Securehold_Admin
                         <?php 
                 wp_nonce_field('securehold_metabox_action', 'securehold_metabox_nonce');
                 ?>
-                        <button type="submit" class="button button-primary" name="securehold_create_now" value="1" style="width:100%; text-align:center; font-size:14px; padding:8px 12px; height:auto;">
-                            <span class="dashicons dashicons-shield" style="vertical-align:middle; margin-right:5px;"></span>
+                        <button type="submit" class="button button-primary" name="securehold_create_now" value="1" style="width:100%; display:inline-flex; align-items:center; justify-content:center; gap:6px; text-align:center; font-size:14px; padding:8px 12px; height:auto;">
+                            <span class="dashicons dashicons-shield" style="display:block; flex:0 0 20px; width:20px; height:20px; line-height:20px;"></span>
                             <?php 
                 echo $deposit && $deposit->status === 'failed' ? esc_html__('Retry Create Hold', 'securehold-security-deposit-holds') : esc_html__('Create Hold Now', 'securehold-security-deposit-holds');
                 ?>
