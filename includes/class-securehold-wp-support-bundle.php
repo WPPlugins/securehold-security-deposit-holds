@@ -26,7 +26,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 class Securehold_Support_Bundle {
 
     /** Bumped when the bundle shape changes, so support can tell versions apart. */
-    const BUNDLE_VERSION = '2.1';
+    const BUNDLE_VERSION = '2.2';
 
     /** Failed holds carried in full, newest first. */
     const MAX_FAILED_HOLDS = 5;
@@ -88,6 +88,7 @@ class Securehold_Support_Bundle {
             'system'         => $this->collect_system(),
             'configuration'  => $this->collect_configuration(),
             'stripe_context' => $this->collect_stripe_context(),
+            'license'        => $this->collect_license_diagnostics(),
             'database'       => $this->collect_database_stats(),
             'failed_holds'   => $failed_holds,
             'failed_hold_logs' => $this->collect_failed_hold_logs( $failed_holds ),
@@ -195,6 +196,33 @@ class Securehold_Support_Bundle {
             'reasons'             => isset( $context['notes'] ) ? array_values( (array) $context['notes'] ) : array(),
             'checked_at'          => isset( $context['checked_at'] ) ? $context['checked_at'] : null,
         );
+    }
+
+    /**
+     * SecureHold PRO license diagnostics, so a future activation problem
+     * (the ticket that motivated this section) can be read from one export
+     * instead of a round of "what does the license page say" emails.
+     *
+     * PRO is never referenced directly — securehold_license_diagnostics()
+     * resolves through the 'securehold_license_diagnostics' filter, which PRO
+     * registers when it loads. Absent PRO, the default shape below is
+     * returned, so this section always has a consistent, documented form.
+     *
+     * Never includes the license key: PRO's filter callback never puts it in
+     * the array it returns, and redact() is a second barrier regardless.
+     *
+     * @since 3.4.7
+     * @return array
+     */
+    protected function collect_license_diagnostics() {
+        $default = array( 'pro_present' => false );
+        $data    = $this->license_diagnostics();
+
+        if ( ! is_array( $data ) || empty( $data ) ) {
+            return $default;
+        }
+
+        return wp_parse_args( $data, $default );
     }
 
     /**
@@ -464,6 +492,11 @@ class Securehold_Support_Bundle {
             // JSON or query style assignments of a credential-ish field.
             '/"(client_secret|api_key|secret_key|secret)"\s*:\s*"[^"]*"/i' => '"$1":"[redacted]"',
             '/\b(client_secret|api_key|secret_key)\s*=\s*[^&\s"\']+/i'     => '$1=[redacted]',
+            // SecureHold license keys (Securehold_LS_License_Key::CHARSET —
+            // A-Z0-9 minus 0/1/I/O — 4 groups of 4). The bundle never places a
+            // license key in a field on purpose; this is a second barrier in
+            // case one ever reaches a log message or error string.
+            '/\b[A-HJ-NP-Z2-9]{4}(?:-[A-HJ-NP-Z2-9]{4}){3}\b/'   => '[redacted:securehold-license-key]',
         );
 
         return preg_replace( array_keys( $patterns ), array_values( $patterns ), $value );
@@ -553,6 +586,11 @@ class Securehold_Support_Bundle {
     /** @return array */
     protected function mode_status() {
         return function_exists( 'securehold_get_stripe_mode_status' ) ? securehold_get_stripe_mode_status() : array();
+    }
+
+    /** @return array */
+    protected function license_diagnostics() {
+        return function_exists( 'securehold_license_diagnostics' ) ? securehold_license_diagnostics() : array( 'pro_present' => false );
     }
 
     /**

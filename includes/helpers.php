@@ -257,6 +257,27 @@ if ( ! function_exists( 'securehold_feature_enabled' ) ) {
     }
 }
 
+if ( ! function_exists( 'securehold_license_diagnostics' ) ) {
+    /**
+     * Non-sensitive PRO license diagnostics, for the Support Bundle.
+     *
+     * FREE never references Securehold_License_Manager directly — PRO
+     * registers add_filter( 'securehold_license_diagnostics', ... ) when it
+     * loads (same decoupling as securehold_feature_enabled()). With PRO
+     * absent, or before its filter is registered, this returns the default
+     * shape below rather than an empty array, so callers never have to
+     * special-case a missing key.
+     *
+     * @since 3.4.7
+     * @return array
+     */
+    function securehold_license_diagnostics() {
+        $default = array( 'pro_present' => false );
+
+        return (array) apply_filters( 'securehold_license_diagnostics', $default );
+    }
+}
+
 if ( ! function_exists( 'securehold_license_status' ) ) {
     /**
      * Returns the current stored license status for SecureHold PRO.

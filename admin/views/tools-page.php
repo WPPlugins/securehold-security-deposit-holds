@@ -199,7 +199,7 @@ if ( ! defined( 'ABSPATH' ) ) exit;
                 </div>
                 <div class="sh-card-body">
                     <p class="sh-card-desc">
-                        <?php esc_html_e( 'Download a sanitized diagnostic bundle to share with support when troubleshooting deposits, webhooks, or configuration issues.', 'securehold-security-deposit-holds' ); ?>
+                        <?php esc_html_e( 'Download a sanitized diagnostic bundle to share with support when troubleshooting deposits, webhooks, license, or configuration issues.', 'securehold-security-deposit-holds' ); ?>
                     </p>
                     <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
                         <?php wp_nonce_field( 'securehold_export_support_bundle_nonce' ); ?>
@@ -210,7 +210,7 @@ if ( ! defined( 'ABSPATH' ) ) exit;
                         </button>
                     </form>
                     <p class="sh-card-hint">
-                        <?php esc_html_e( 'The bundle contains environment info, sanitized settings, and recent logs. API keys and secrets are never included in full.', 'securehold-security-deposit-holds' ); ?>
+                        <?php esc_html_e( 'The bundle contains environment info, sanitized settings, recent logs, and, when SecureHold PRO is installed, non-sensitive license status. API keys and secrets are never included in full.', 'securehold-security-deposit-holds' ); ?>
                     </p>
                 </div>
             </div>
