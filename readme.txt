@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.0
 Requires PHP: 7.4
-Stable tag: 3.4.7
+Stable tag: 3.4.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -221,11 +221,27 @@ This plugin connects to the Stripe API to create and manage payment authorizatio
 * Stripe Terms of Service: https://stripe.com/tos
 * Stripe Privacy Policy: https://stripe.com/privacy
 
+**SecureHold Usage Telemetry (opt-in)**
+
+This plugin can optionally send minimal pseudonymous usage data to secureholdwp.com (SecureHold's own servers). This is off by default and strictly opt-in — nothing is sent unless you enable "Share usage data" in Connection settings, and you can turn it off at any time, which stops all future check-ins immediately.
+
+* Service: SecureHold usage telemetry
+* Endpoint: https://secureholdwp.com
+* Data transmitted, once a day while enabled: a randomly generated site identifier that is not derived from your domain or any personal data; the SecureHold, WordPress, and WooCommerce version numbers; the dates SecureHold was first activated and usage sharing was enabled, when available; whether a compatible Stripe configuration appears to be present (yes/no only); and whether a deposit hold has ever been created on your site (yes/no only).
+* Data never transmitted: your domain or site URL, your email address, any WooCommerce order or customer data, any Stripe account/key/payment data, any SecureHold PRO license data, or any cookie/session data.
+* Privacy Policy: https://secureholdwp.com/privacy-policy/
+* Terms of Use: https://secureholdwp.com/terms/
+
 **Deactivation feedback (optional)**
 
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.4.8 =
+
+* Added: optional, privacy-conscious usage telemetry to help us understand real-world SecureHold usage and improve the plugin. Off by default — enable it from Connection settings ("Share usage data") if you'd like to help; you can turn it off again at any time. See External Services above for exactly what is and isn't sent.
+* Improvement: Support Bundle redaction now also covers WordPress and WooCommerce session cookies, as a second line of defense on top of the existing API key and token protections.
 
 = 3.4.7 =
 

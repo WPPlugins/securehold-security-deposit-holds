@@ -95,6 +95,13 @@ class Securehold_Hold_State {
         // once. A replayed webhook must never push an existing deadline further
         // out — that would keep a hold alive past the window the customer was
         // told about.
+        // Tracked ahead of the DB write below, before $hold's own fields are
+        // touched: this is the one point that reliably answers "has this
+        // site ever had a hold actually authorized", for the opt-in
+        // telemetry flag (Securehold_Wp_Telemetry::mark_first_hold_created).
+        // No hold/order identifier travels with the action — just the fact.
+        $is_first_authorization = ( $to === 'authorized' && empty( $hold->authorized_at ) );
+
         if ( $to === 'authorized' ) {
             if ( empty( $hold->authorized_at ) ) {
                 $fields['authorized_at'] = $stamp;
@@ -119,6 +126,10 @@ class Securehold_Hold_State {
         self::project( $hold->order_id, $to, isset( $fields['captured_amount'] ) ? $fields['captured_amount'] : null );
 
         self::log( "Hold state: {$from} -> {$to}", $hold, $from, $to, $source, 'info' );
+
+        if ( $is_first_authorization ) {
+            do_action( 'securehold_hold_first_authorized' );
+        }
 
         return self::result( true, $from, $to, 'applied' );
     }

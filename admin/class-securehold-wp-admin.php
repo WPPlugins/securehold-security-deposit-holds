@@ -1869,6 +1869,12 @@ class Securehold_Admin
         if ($hook === 'index.php') {
             wp_enqueue_script('securehold-admin-config-notice', \SECUREHOLD_PLUGIN_URL . 'assets/js/admin-config-notice.js', array('jquery'), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/js/admin-config-notice.js') ?: \SECUREHOLD_VERSION, \true);
         }
+        // ── SecureHold's own admin pages: opt-in telemetry notice handler ──
+        // maybe_show_optin_notice() renders via the securehold_after_page_header
+        // hook, fired on every SecureHold screen — this loads alongside it.
+        if (\strpos($hook, 'securehold') !== \false) {
+            wp_enqueue_script('securehold-admin-telemetry-notice', \SECUREHOLD_PLUGIN_URL . 'assets/js/admin-telemetry-notice.js', array('jquery'), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/js/admin-telemetry-notice.js') ?: \SECUREHOLD_VERSION, \true);
+        }
         // Order edit screens (classic + HPOS) need admin.js: it's what actually
         // handles .sh-btn-capture / .sh-btn-release clicks (opens the capture modal,
         // fires the release AJAX call) for the metabox rendered by render_order_metabox().

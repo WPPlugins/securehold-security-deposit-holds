@@ -47,5 +47,15 @@ class Securehold_Activator {
                 add_option($key, $value);
             }
         }
+
+        // Written once, on the first activation this install ever runs — never
+        // overwritten by a later deactivate/reactivate. This is the only
+        // reliable "when did this site start using SecureHold" timestamp; a
+        // site upgrading from an older version never passes through here, so
+        // opt-in telemetry sends no activated_at for those rather than
+        // guessing one from "now".
+        if ( get_option( 'securehold_activated_at' ) === false ) {
+            add_option( 'securehold_activated_at', current_time( 'mysql' ), '', false );
+        }
     }
 }

@@ -489,6 +489,28 @@ class Securehold_Support_Bundle {
             // Authorization headers, however they were captured.
             '/\bBearer\s+[A-Za-z0-9._\-]+/i'                     => 'Bearer [redacted]',
             '/\bAuthorization\s*:\s*\S+/i'                       => 'Authorization: [redacted]',
+            // Cookie / Set-Cookie headers, however they were captured. The
+            // whole value is stripped rather than parsed cookie-by-cookie —
+            // same approach as the Authorization pattern above — so several
+            // cookies in one header, or attributes like Path/Secure, are all
+            // covered without trying to parse them individually. Checked
+            // before the plain "Cookie:" pattern, and excluded from it via a
+            // lookbehind, so "Set-Cookie:" is never redacted as "Set-" +
+            // "Cookie: [redacted]".
+            '/\bSet-Cookie\s*:\s*[^\r\n]+/i'                     => 'Set-Cookie: [redacted]',
+            '/(?<!Set-)\bCookie\s*:\s*[^\r\n]+/i'                => 'Cookie: [redacted]',
+            // WordPress session/auth cookies, even without a header prefix —
+            // e.g. a raw cookie string picked up by a proxy or debug log.
+            // The cookie name is kept for diagnosis, only the value is
+            // stripped, so "Path=/; Secure" style attributes after it are
+            // left alone rather than swept into the match.
+            '/\b(wordpress_logged_in_[A-Za-z0-9]+)=[^;\s]+/i'    => '$1=[redacted]',
+            '/\b(wordpress_sec_[A-Za-z0-9]+)=[^;\s]+/i'          => '$1=[redacted]',
+            '/\b(wordpress_[A-Za-z0-9]+)=[^;\s]+/i'              => '$1=[redacted]',
+            // WooCommerce's own session cookie — the one session identifier
+            // this plugin's own architecture (a WooCommerce extension) makes
+            // relevant beyond core WordPress auth cookies.
+            '/\b(wp_woocommerce_session_[A-Za-z0-9]+)=[^;\s]+/i' => '$1=[redacted]',
             // JSON or query style assignments of a credential-ish field.
             '/"(client_secret|api_key|secret_key|secret)"\s*:\s*"[^"]*"/i' => '"$1":"[redacted]"',
             '/\b(client_secret|api_key|secret_key)\s*=\s*[^&\s"\']+/i'     => '$1=[redacted]',

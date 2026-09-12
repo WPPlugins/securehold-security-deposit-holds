@@ -182,6 +182,24 @@ if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_
             array( 'value' => $logging_value ),
             'debug'
         );
+
+        // Usage telemetry toggle — routed through Securehold_Wp_Telemetry so
+        // opting in from Settings creates the site id and sends the first
+        // heartbeat exactly like the notice's "Allow usage tracking" button,
+        // and opting out unschedules the next heartbeat immediately. Only
+        // acted on when the value actually changes, so re-saving this tab
+        // with the box already in its current state never re-sends a
+        // heartbeat or resets telemetry_enabled_at.
+        $telemetry_was_enabled = ( get_option( 'securehold_telemetry_enabled', 'no' ) === 'yes' );
+        $telemetry_now_enabled = isset( $_POST['securehold_telemetry_enabled'] );
+        if ( class_exists( 'Securehold_Wp_Telemetry' ) && $telemetry_now_enabled !== $telemetry_was_enabled ) {
+            $telemetry = new Securehold_Wp_Telemetry();
+            if ( $telemetry_now_enabled ) {
+                $telemetry->opt_in();
+            } else {
+                $telemetry->opt_out();
+            }
+        }
     }
 
     // ── Appearance & Frontend tab ──
@@ -581,6 +599,18 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                                 </label>
                                 <p class="description" style="margin-top:0.5rem;">
                                     <?php esc_html_e('When enabled, SecureHold logs detailed technical information (Layer 1/2/3 injection details, Stripe request args, hook names). When disabled, only essential events (hold created, hold failed, warnings, errors) are logged. Errors and warnings are always logged regardless of this setting.', 'securehold-security-deposit-holds'); ?>
+                                </p>
+                            </div>
+
+                            <div class="sh-divider-gradient"></div>
+                            <h3 style="margin-top:0;"><?php esc_html_e( 'Privacy', 'securehold-security-deposit-holds' ); ?></h3>
+                            <div class="sh-input-field">
+                                <label style="display:flex; align-items:center; gap:0.5rem; cursor:pointer;">
+                                    <input type="checkbox" name="securehold_telemetry_enabled" value="yes" <?php checked( get_option( 'securehold_telemetry_enabled', 'no' ), 'yes' ); ?>>
+                                    <strong><?php esc_html_e( 'Share usage data', 'securehold-security-deposit-holds' ); ?></strong>
+                                </label>
+                                <p class="description" style="margin-top:0.5rem;">
+                                    <?php esc_html_e( 'Sends a small, pseudonymous, daily check-in to secureholdwp.com: SecureHold/WordPress/WooCommerce versions, whether Stripe looks configured, and whether a deposit hold has ever been created — never a domain, email, order, key, or customer data. Off by default; turning this off stops all future check-ins immediately.', 'securehold-security-deposit-holds' ); ?>
                                 </p>
                             </div>
                         </div>
