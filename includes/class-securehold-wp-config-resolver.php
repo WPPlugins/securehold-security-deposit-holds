@@ -52,9 +52,10 @@ class Securehold_Config_Resolver {
      * Type priority for cross-level tie-breaking (lower = higher priority).
      */
     private static $type_priority = array(
-        'product_rule'  => 1,
-        'category_rule' => 2,
-        'global'        => 3,
+        'product_rule'       => 1,
+        'magepeople_deposit' => 2,
+        'category_rule'      => 3,
+        'global'             => 4,
     );
 
     /**
@@ -181,6 +182,19 @@ class Securehold_Config_Resolver {
                     $result['explain']       = null;
                     return $result;
                 }
+            }
+
+            // MagePeople "Booking and Rental Manager" (opt-in bridge). Only
+            // reached when no product_rule matched above.
+            $mp_settings = self::get_magepeople_settings( $product_id );
+            if ( null !== $mp_settings ) {
+                $product = wc_get_product( $product_id );
+                $label   = $product ? $product->get_formatted_name() : '#' . $product_id;
+                $result  = self::build_result( 'magepeople_deposit', $product_id, $label, $mp_settings, null );
+                $result['conflict_info'] = null;
+                $result['policy']        = 'priority_chain';
+                $result['explain']       = null;
+                return $result;
             }
 
             // Category Rule (may have multi-category conflict for a single product).
@@ -387,6 +401,39 @@ class Securehold_Config_Resolver {
                 );
             }
 
+            // ── MagePeople "Booking and Rental Manager" candidates (opt-in) ──
+            // Skipped entirely for products that already got a product_rule
+            // candidate above — an explicit SecureHold Product Rule always
+            // wins, so there is no need to even build the competing candidate.
+            foreach ( $items as $item ) {
+                $pid = $item->get_product_id();
+                if ( get_post_meta( $pid, '_securehold_enabled', true ) === 'yes' ) {
+                    continue;
+                }
+
+                $mp_settings = self::get_magepeople_settings( $pid );
+                if ( null === $mp_settings ) {
+                    continue;
+                }
+
+                $product = wc_get_product( $pid );
+                $label   = $product ? $product->get_formatted_name() : '#' . $pid;
+                $raw     = $mp_settings['deposit_amount'];
+                $timing  = 'immediate'; // No MagePeople timing signal; used for strategy_prio sort only — build_result() falls back to Global's real timing.
+
+                $candidates[] = array(
+                    'type'            => 'magepeople_deposit',
+                    'id'              => (int) $pid,
+                    'label'           => $label,
+                    'settings'        => $mp_settings,
+                    'amount_resolved' => self::resolve_amount( $raw, $order ),
+                    'amount_raw'      => $raw,
+                    'timing'          => $timing,
+                    'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
+                    'type_prio'       => self::$type_priority['magepeople_deposit'],
+                );
+            }
+
             // ── Category Rule candidates (deduplicated by term_id) ──
             $all_rules = get_option( 'securehold_category_rules', array() );
             if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
@@ -524,6 +571,26 @@ class Securehold_Config_Resolver {
             $result = self::build_result( 'product_rule', $c['id'], $c['label'], $c['settings'], $order );
             $result['conflict_info']  = null;
             $result['_winner_reason'] = 'Product rule matched (priority chain — first product rule wins).';
+            $result['_tie_breaks']    = array();
+            return $result;
+        }
+
+        // Pass 1.5: MagePeople deposits (opt-in bridge). First match wins,
+        // same simple rule as product rules — an explicit SecureHold Product
+        // Rule always wins because it was already returned in Pass 1 above,
+        // and collect_all_candidates() never emits both for the same product.
+        $mp_candidates = array();
+        foreach ( $candidates as $c ) {
+            if ( 'magepeople_deposit' === $c['type'] ) {
+                $mp_candidates[] = $c;
+            }
+        }
+
+        if ( ! empty( $mp_candidates ) ) {
+            $c      = $mp_candidates[0];
+            $result = self::build_result( 'magepeople_deposit', $c['id'], $c['label'], $c['settings'], $order );
+            $result['conflict_info']  = null;
+            $result['_winner_reason'] = 'MagePeople security deposit matched (priority chain — first match wins).';
             $result['_tie_breaks']    = array();
             return $result;
         }
@@ -994,6 +1061,70 @@ class Securehold_Config_Resolver {
      * @param WC_Order|null $order      Order for percentage resolution.
      * @return float Resolved numeric amount.
      */
+    /**
+     * MagePeople "Booking and Rental Manager" compatibility bridge (opt-in).
+     *
+     * Reads the Rent Item's own security-deposit meta directly — never calls
+     * a MagePeople function — so this is a no-op with zero risk when the
+     * plugin is absent, inactive, or the Rent Item has never used the field.
+     *
+     * The WooCommerce product_id SecureHold receives is NOT always the Rent
+     * Item itself. MagePeople supports two setups:
+     *   - Standalone: the Rent Item post IS the sellable WC product (same ID).
+     *   - Linked: a separate WC product carries 'link_rbfw_id' postmeta
+     *     pointing at the real Rent Item that holds the deposit config
+     *     (mirrors MagePeople's own resolution in
+     *     RBFW_Woocommerse::rbfw_add_info_to_cart_item()).
+     * Both are resolved here so a linked setup is never silently missed.
+     *
+     * V1 scope: fixed amounts only. Percentage-type MagePeople deposits are
+     * intentionally skipped — this resolver has no reliable per-item subtotal
+     * at this point (only the full order/no order), so a percentage here
+     * would silently use the wrong base. Skipping is safe: it simply falls
+     * through to Category Rule / Global, exactly like "no MagePeople deposit
+     * configured" would.
+     *
+     * @param  int $product_id WooCommerce product_id as seen by the resolver.
+     * @return array|null  array('deposit_amount' => string) or null (no candidate).
+     */
+    public static function get_magepeople_settings( $product_id ) {
+        if ( get_option( 'securehold_magepeople_deposit_enabled', 'no' ) !== 'yes' ) {
+            return null;
+        }
+
+        $rent_item_id = $product_id;
+        $linked_id    = get_post_meta( $product_id, 'link_rbfw_id', true );
+        if ( ! empty( $linked_id ) ) {
+            $rent_item_id = (int) $linked_id;
+        }
+
+        if ( get_post_meta( $rent_item_id, 'rbfw_enable_security_deposit', true ) !== 'yes' ) {
+            return null;
+        }
+
+        $type = get_post_meta( $rent_item_id, 'rbfw_security_deposit_type', true );
+        if ( 'percentage' === $type ) {
+            return null; // Unsupported in this first integration — see docblock.
+        }
+
+        $amount = get_post_meta( $rent_item_id, 'rbfw_security_deposit_amount', true );
+        if ( ! is_numeric( $amount ) ) {
+            return null;
+        }
+
+        $amount = (float) $amount;
+        if ( $amount <= 0 ) {
+            return null;
+        }
+
+        return array(
+            'deposit_amount' => (string) $amount,
+            // No capture_timing from MagePeople — build_result() falls back
+            // to Global's timing and tracks it in 'fallbacks'.
+            'capture_timing' => null,
+        );
+    }
+
     private static function resolve_amount( $raw_amount, $order ) {
         if ( empty( $raw_amount ) ) {
             return 0;

@@ -292,6 +292,49 @@ class Securehold_Deposit_Computation_Service {
                     );
                 }
             }
+
+            // Pass 1.5: MagePeople deposits (opt-in bridge), v2 deterministic
+            // winner selection. Only reached when no product rule matched
+            // above — mirrors Securehold_Config_Resolver::apply_priority_chain().
+            $mp_candidates = array();
+            foreach ( $cart_items as $cart_item ) {
+                $product_id = $cart_item['product_id'];
+                $config     = Securehold_Config_Resolver::resolve_for_product( $product_id );
+                if ( ! isset( $config['source'] ) || 'magepeople_deposit' !== $config['source'] ) {
+                    continue;
+                }
+                $amount = self::extract_display_amount( $config );
+                $timing = isset( $config['timing'] ) ? $config['timing'] : 'immediate';
+                $mp_candidates[] = array(
+                    'amount'       => $amount,
+                    'prio'         => isset( $strategy_priority[ $timing ] ) ? $strategy_priority[ $timing ] : 99,
+                    'product_id'   => $product_id,
+                    'timing'       => $timing,
+                    'source_label' => isset( $config['source_label'] ) ? $config['source_label'] : '',
+                );
+            }
+            if ( ! empty( $mp_candidates ) ) {
+                $best = $mp_candidates[0];
+                for ( $i = 1; $i < count( $mp_candidates ); $i++ ) {
+                    $c = $mp_candidates[ $i ];
+                    if ( $c['amount'] > $best['amount']
+                        || ( $c['amount'] === $best['amount'] && $c['prio'] < $best['prio'] )
+                        || ( $c['amount'] === $best['amount'] && $c['prio'] === $best['prio'] && $c['product_id'] < $best['product_id'] )
+                    ) {
+                        $best = $c;
+                    }
+                }
+                if ( $best['amount'] > 0 ) {
+                    return array(
+                        'aggregation_mode' => 'per_order',
+                        'total_amount'     => $best['amount'],
+                        'has_hold'         => true,
+                        'source'           => 'magepeople_deposit',
+                        'source_label'     => $best['source_label'],
+                        'timing'           => $best['timing'],
+                    );
+                }
+            }
         } else {
             // Legacy: first product rule match wins.
             foreach ( $cart_items as $cart_item ) {
@@ -311,6 +354,28 @@ class Securehold_Deposit_Computation_Service {
                         'total_amount'     => $amount,
                         'has_hold'         => true,
                         'source'           => 'product_rule',
+                        'source_label'     => isset( $config['source_label'] ) ? $config['source_label'] : '',
+                        'timing'           => isset( $config['timing'] ) ? $config['timing'] : 'immediate',
+                    );
+                }
+            }
+
+            // Pass 1.5: MagePeople deposits (opt-in bridge) — first match
+            // wins, mirroring the legacy product-rule loop just above. Only
+            // reached when no product rule matched.
+            foreach ( $cart_items as $cart_item ) {
+                $product_id = $cart_item['product_id'];
+                $config     = Securehold_Config_Resolver::resolve_for_product( $product_id );
+                if ( ! isset( $config['source'] ) || 'magepeople_deposit' !== $config['source'] ) {
+                    continue;
+                }
+                $amount = self::extract_display_amount( $config );
+                if ( $amount > 0 ) {
+                    return array(
+                        'aggregation_mode' => 'per_order',
+                        'total_amount'     => $amount,
+                        'has_hold'         => true,
+                        'source'           => 'magepeople_deposit',
                         'source_label'     => isset( $config['source_label'] ) ? $config['source_label'] : '',
                         'timing'           => isset( $config['timing'] ) ? $config['timing'] : 'immediate',
                     );

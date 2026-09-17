@@ -168,6 +168,12 @@ if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_
             'securehold_require_deposit_auth',
             isset( $_POST['securehold_require_deposit_auth'] ) ? '1' : ''
         );
+
+        // MagePeople compatibility bridge (checkbox — opt-in, default: disabled).
+        update_option(
+            'securehold_magepeople_deposit_enabled',
+            isset( $_POST['securehold_magepeople_deposit_enabled'] ) ? 'yes' : 'no'
+        );
     }
 
     // Debug logging toggle (checkbox — only update when Connection tab is submitted;
@@ -328,13 +334,10 @@ if ( $active_tab === 'product-rules' ) {
 if ( in_array( $active_tab, array( 'automation', 'deposits' ), true ) ) {
     $active_tab = 'rule-engine-global';
 }
-// FREE fallback: Product/Category Rules sub-tabs are PRO-only. When PRO is not
-// active, redirect those sub-tab keys to the Global Configuration sub-tab so a
-// direct URL never lands on an empty page. PRO keeps its own routing.
-if ( in_array( $active_tab, array( 'rule-engine-products', 'rule-engine-categories' ), true )
-     && ! securehold_rule_engine_enabled() ) {
-    $active_tab = 'rule-engine-global';
-}
+// Product/Category Rules sub-tabs are always reachable. When PRO's Rule
+// Engine is not active, they render a locked PRO preview (see below) instead
+// of redirecting away — no PRO logic runs, no settings are read or saved.
+// When PRO is active, its own routing renders the real UI as before.
 
 /**
  * Base tab definitions for the Settings page.
@@ -679,6 +682,10 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                     if ( $rule_sub === 'rule-engine' ) {
                         $rule_sub = 'rule-engine-global';
                     }
+                    // True when the current sub-tab is a locked PRO preview (no
+                    // fields to save) — used below to hide the Save Settings button.
+                    $sh_rule_preview_locked = in_array( $rule_sub, array( 'rule-engine-products', 'rule-engine-categories' ), true )
+                        && ! securehold_rule_engine_enabled();
                     ?>
 
                     <!-- Sub-tabs navigation -->
@@ -687,16 +694,16 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                             <span class="dashicons dashicons-admin-settings"></span>
                             <?php esc_html_e( 'Global Configuration', 'securehold-security-deposit-holds' ); ?>
                         </a>
-                        <?php if ( securehold_rule_engine_enabled() ) : ?>
                         <a href="?page=securehold-settings&tab=rule-engine-products" class="sh-subtab-link <?php echo $rule_sub === 'rule-engine-products' ? 'active' : ''; ?>">
                             <span class="dashicons dashicons-products"></span>
                             <?php esc_html_e( 'Product Rules', 'securehold-security-deposit-holds' ); ?>
+                            <?php if ( ! securehold_rule_engine_enabled() ) : ?><span class="sh-pro-badge"><?php esc_html_e( 'PRO', 'securehold-security-deposit-holds' ); ?></span><?php endif; ?>
                         </a>
                         <a href="?page=securehold-settings&tab=rule-engine-categories" class="sh-subtab-link <?php echo $rule_sub === 'rule-engine-categories' ? 'active' : ''; ?>">
                             <span class="dashicons dashicons-category"></span>
                             <?php esc_html_e( 'Category Rules', 'securehold-security-deposit-holds' ); ?>
+                            <?php if ( ! securehold_rule_engine_enabled() ) : ?><span class="sh-pro-badge"><?php esc_html_e( 'PRO', 'securehold-security-deposit-holds' ); ?></span><?php endif; ?>
                         </a>
-                        <?php endif; ?>
                         <button type="button" class="sh-subtab-link sh-clause-modal-trigger"
                                 aria-haspopup="dialog" aria-controls="sh-clause-modal"
                                 style="margin-left:auto;">
@@ -746,10 +753,32 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                     <?php if ( $rule_sub === 'rule-engine-global' ) : ?>
                         <!-- Global Configuration sub-tab -->
                         <?php include plugin_dir_path( __FILE__ ) . 'rule-engine-global-tab.php'; ?>
-                    <?php elseif ( $rule_sub === 'rule-engine-products' && securehold_rule_engine_enabled() ) : ?>
-                        <!-- Product Rules: rendered by PRO via securehold_settings_tab_content. -->
-                    <?php elseif ( $rule_sub === 'rule-engine-categories' && securehold_rule_engine_enabled() ) : ?>
-                        <!-- Category Rules: rendered by PRO via securehold_settings_tab_content. -->
+                    <?php elseif ( $rule_sub === 'rule-engine-products' ) : ?>
+                        <?php if ( securehold_rule_engine_enabled() ) : ?>
+                            <!-- Product Rules: rendered by PRO via securehold_settings_tab_content. -->
+                        <?php else : ?>
+                            <?php
+                            // FREE preview only — no PRO logic, no settings read or saved.
+                            $sh_locked_title       = __( 'Product Rules', 'securehold-security-deposit-holds' );
+                            $sh_locked_description = __( 'Set a different deposit amount, or exclude a product entirely, on a per-product basis — instead of one rule for the whole store.', 'securehold-security-deposit-holds' );
+                            $sh_locked_icon        = 'dashicons-products';
+                            include plugin_dir_path( __FILE__ ) . 'partials/pro-locked-panel.php';
+                            unset( $sh_locked_title, $sh_locked_description, $sh_locked_icon );
+                            ?>
+                        <?php endif; ?>
+                    <?php elseif ( $rule_sub === 'rule-engine-categories' ) : ?>
+                        <?php if ( securehold_rule_engine_enabled() ) : ?>
+                            <!-- Category Rules: rendered by PRO via securehold_settings_tab_content. -->
+                        <?php else : ?>
+                            <?php
+                            // FREE preview only — no PRO logic, no settings read or saved.
+                            $sh_locked_title       = __( 'Category Rules', 'securehold-security-deposit-holds' );
+                            $sh_locked_description = __( 'Set a different deposit amount for every product category, instead of a single global rule.', 'securehold-security-deposit-holds' );
+                            $sh_locked_icon        = 'dashicons-category';
+                            include plugin_dir_path( __FILE__ ) . 'partials/pro-locked-panel.php';
+                            unset( $sh_locked_title, $sh_locked_description, $sh_locked_icon );
+                            ?>
+                        <?php endif; ?>
                     <?php endif; ?>
 
                 <?php endif; ?>
@@ -775,8 +804,34 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                 do_action( 'securehold_settings_tab_content', $active_tab );
                 ?>
 
+                <?php
+                /**
+                 * Email Branding PRO preview — FREE fallback only.
+                 *
+                 * PRO hooks 'securehold_settings_tab_content' above to render its real
+                 * Email Branding section whenever it is active (self-gated on
+                 * $active_tab === 'notifications', no separate feature flag). Checking
+                 * has_action() here — instead of a new feature flag — avoids ever
+                 * showing this preview alongside the real PRO UI.
+                 */
+                if ( 'notifications' === $active_tab && ! has_action( 'securehold_settings_tab_content' ) ) :
+                    ?>
+                    <div class="sh-card">
+                        <div class="sh-locked-feature sh-locked-feature--compact">
+                            <span class="dashicons dashicons-art sh-locked-feature__icon" aria-hidden="true" style="font-size:1.75rem;width:1.75rem;height:1.75rem;"></span>
+                            <h3 style="font-size:1rem;">
+                                <?php esc_html_e( 'Email Branding', 'securehold-security-deposit-holds' ); ?>
+                                <span class="sh-pro-badge"><?php esc_html_e( 'PRO', 'securehold-security-deposit-holds' ); ?></span>
+                            </h3>
+                            <p><?php esc_html_e( 'Add your logo and brand colors to every SecureHold email, on top of the templates above.', 'securehold-security-deposit-holds' ); ?></p>
+                            <a href="<?php echo esc_url( SECUREHOLD_WP_URL_PRICING ); ?>" target="_blank" rel="noopener noreferrer" class="sh-btn sh-btn-secondary sh-btn-sm">
+                                <?php esc_html_e( 'Learn More', 'securehold-security-deposit-holds' ); ?>
+                            </a>
+                        </div>
+                    </div>
+                <?php endif; ?>
 
-                <?php if ( $active_tab !== 'notifications' ) : ?>
+                <?php if ( $active_tab !== 'notifications' && empty( $sh_rule_preview_locked ) ) : ?>
                 <div class="sh-card" style="margin-top: 2rem; background: transparent; box-shadow: none; border: none; padding: 0; display: flex; justify-content: flex-end;">
                     <button type="submit" id="sh-save-settings-btn" class="sh-btn sh-btn-primary sh-btn-lg" style="padding: 0.75rem 2rem; font-size: 1rem;">
                         <span class="dashicons dashicons-saved" style="margin-right: 8px;"></span>
@@ -873,6 +928,16 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
                             </h2>
                         </div>
                         <div class="sh-card-body" style="padding:1.25rem;">
+
+                            <?php if ( ! securehold_feature_enabled( 'tools' ) ) : ?>
+                            <!-- FREE preview only — informational note, no PRO logic, no second simulator. -->
+                            <p class="sh-card-hint" style="margin:0 0 1rem;">
+                                <span class="sh-pro-badge"><?php esc_html_e( 'PRO', 'securehold-security-deposit-holds' ); ?></span>
+                                <?php esc_html_e( 'Advanced simulation', 'securehold-security-deposit-holds' ); ?>
+                                &mdash;
+                                <?php esc_html_e( 'simulate a full multi-product cart in SecureHold PRO.', 'securehold-security-deposit-holds' ); ?>
+                            </p>
+                            <?php endif; ?>
 
                             <!-- Product Search (Add to Cart) -->
                             <div class="sh-sim-section">

@@ -2,9 +2,9 @@
 Contributors: secureholdwp
 Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
-Tested up to: 7.0
+Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.4.8
+Stable tag: 3.4.9
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -223,7 +223,7 @@ This plugin connects to the Stripe API to create and manage payment authorizatio
 
 **SecureHold Usage Telemetry (opt-in)**
 
-This plugin can optionally send minimal pseudonymous usage data to secureholdwp.com (SecureHold's own servers). This is off by default and strictly opt-in — nothing is sent unless you enable "Share usage data" in Connection settings, and you can turn it off at any time, which stops all future check-ins immediately.
+This plugin can optionally send minimal pseudonymous usage data to secureholdwp.com (SecureHold's own servers). This is off by default and strictly opt-in: nothing is sent unless you enable "Share usage data" in Connection settings, and you can turn it off at any time, which stops all future check-ins immediately.
 
 * Service: SecureHold usage telemetry
 * Endpoint: https://secureholdwp.com
@@ -238,14 +238,19 @@ When the plugin is deactivated, an optional feedback form appears in the WordPre
 
 == Changelog ==
 
+= 3.4.9 =
+
+* Added: contextual, clearly-labeled previews of SecureHold PRO features in the FREE admin interface (Deposit Rules, Notifications, Tools, the deposit simulator, and Logs). These previews are informational only, so FREE users can see what PRO adds without any PRO logic, settings, or interactive controls in FREE itself.
+* Added: optional integration with Booking and Rental Manager - MagePeople to reuse a Rent Item's fixed security deposit amount for SecureHold's own hold, and to prevent MagePeople from also adding that deposit to the WooCommerce payable total when enabled. Opt-in and disabled by default (Settings > Deposit Rules > Third-Party Compatibility). Fixed amounts only in this version: percentage-type MagePeople deposits are not supported and are safely ignored, falling back to your existing Category or Global deposit rules.
+
 = 3.4.8 =
 
-* Added: optional, privacy-conscious usage telemetry to help us understand real-world SecureHold usage and improve the plugin. Off by default — enable it from Connection settings ("Share usage data") if you'd like to help; you can turn it off again at any time. See External Services above for exactly what is and isn't sent.
+* Added: optional, privacy-conscious usage telemetry to help us understand real-world SecureHold usage and improve the plugin. Off by default. Enable it from Connection settings ("Share usage data") if you'd like to help; you can turn it off again at any time. See External Services above for exactly what is and isn't sent.
 * Improvement: Support Bundle redaction now also covers WordPress and WooCommerce session cookies, as a second line of defense on top of the existing API key and token protections.
 
 = 3.4.7 =
 
-* Improvement: the Export Support Bundle tool (Tools > System) now includes a License section when SecureHold PRO is installed — status, plan, last check time, and details of the last activation or check attempt (HTTP status, connection errors) — so a licensing issue can be diagnosed from the bundle alone.
+* Improvement: the Export Support Bundle tool (Tools > System) now includes a License section when SecureHold PRO is installed: status, plan, last check time, and details of the last activation or check attempt (HTTP status, connection errors), so a licensing issue can be diagnosed from the bundle alone.
 
 = 3.4.6 =
 
@@ -273,7 +278,7 @@ When the plugin is deactivated, an optional feedback form appears in the WordPre
 
 = 3.4.3 =
 
-* Fix: product and category deposit rules created by the Rule Engine no longer stay active after the Rule Engine becomes unavailable — deposit calculation now correctly falls back to the global rule in that case.
+* Fix: product and category deposit rules created by the Rule Engine no longer stay active after the Rule Engine becomes unavailable. Deposit calculation now correctly falls back to the global rule in that case.
 * Fix: existing product and category rules are preserved and automatically resume being applied once the Rule Engine is available again; no rule data is lost.
 * Removed: the legacy per-product "Security Deposit" tab on the WooCommerce product edit screen, which had no effect on the deposit amount actually applied at checkout.
 * Fix: the Capture button on the WooCommerce order edit screen (classic and HPOS) now correctly opens the capture dialog; it previously had no effect.
