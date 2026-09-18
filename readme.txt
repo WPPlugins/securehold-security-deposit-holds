@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.4.9
+Stable tag: 3.4.10
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -237,6 +237,11 @@ This plugin can optionally send minimal pseudonymous usage data to secureholdwp.
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.4.10 =
+
+* Fix: MagePeople bridge now works correctly in FREE when PRO Rule Engine is not enabled.
+* Fix: Settings now return to the same tab after saving.
 
 = 3.4.9 =
 

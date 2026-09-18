@@ -163,12 +163,11 @@ class Securehold_Config_Resolver {
     public static function resolve_for_product( $product_id ) {
         self::load_dependencies();
 
-        // Product Rule and Category Rule are premium (PRO Rule Engine) candidates.
-        // When the Rule Engine is not active, skip straight to Global — even if
-        // legacy _securehold_enabled / _securehold_capture_timing / category rule
-        // data still exists in the database (e.g. PRO was deactivated).
+        // Product Rule is a premium (PRO Rule Engine) candidate. When the Rule
+        // Engine is not active, skip it — even if legacy _securehold_enabled /
+        // _securehold_capture_timing data still exists in the database (e.g.
+        // PRO was deactivated).
         if ( securehold_rule_engine_enabled() ) {
-            // Product Rule.
             $product_enabled = get_post_meta( $product_id, '_securehold_enabled', true );
             if ( $product_enabled === 'yes' ) {
                 $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
@@ -183,21 +182,25 @@ class Securehold_Config_Resolver {
                     return $result;
                 }
             }
+        }
 
-            // MagePeople "Booking and Rental Manager" (opt-in bridge). Only
-            // reached when no product_rule matched above.
-            $mp_settings = self::get_magepeople_settings( $product_id );
-            if ( null !== $mp_settings ) {
-                $product = wc_get_product( $product_id );
-                $label   = $product ? $product->get_formatted_name() : '#' . $product_id;
-                $result  = self::build_result( 'magepeople_deposit', $product_id, $label, $mp_settings, null );
-                $result['conflict_info'] = null;
-                $result['policy']        = 'priority_chain';
-                $result['explain']       = null;
-                return $result;
-            }
+        // MagePeople "Booking and Rental Manager" (FREE, opt-in bridge) — gated
+        // only by its own securehold_magepeople_deposit_enabled option, never by
+        // the PRO Rule Engine. Only reached when no product_rule matched above.
+        $mp_settings = self::get_magepeople_settings( $product_id );
+        if ( null !== $mp_settings ) {
+            $product = wc_get_product( $product_id );
+            $label   = $product ? $product->get_formatted_name() : '#' . $product_id;
+            $result  = self::build_result( 'magepeople_deposit', $product_id, $label, $mp_settings, null );
+            $result['conflict_info'] = null;
+            $result['policy']        = 'priority_chain';
+            $result['explain']       = null;
+            return $result;
+        }
 
-            // Category Rule (may have multi-category conflict for a single product).
+        // Category Rule is a premium (PRO Rule Engine) candidate (may have
+        // multi-category conflict for a single product).
+        if ( securehold_rule_engine_enabled() ) {
             $all_rules = get_option( 'securehold_category_rules', array() );
             if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
                 $terms = wp_get_object_terms( $product_id, 'product_cat', array(
@@ -367,11 +370,10 @@ class Securehold_Config_Resolver {
     private static function collect_all_candidates( $items, $order ) {
         $candidates = array();
 
-        // Product Rule and Category Rule candidates are premium (PRO Rule Engine).
-        // Skip collecting them entirely when the Rule Engine is not active — even
-        // if legacy rule data still exists in the database (e.g. PRO deactivated).
+        // Product Rule candidates are premium (PRO Rule Engine). Skip collecting
+        // them entirely when the Rule Engine is not active — even if legacy rule
+        // data still exists in the database (e.g. PRO deactivated).
         if ( securehold_rule_engine_enabled() ) {
-            // ── Product Rule candidates ──
             foreach ( $items as $item ) {
                 $pid = $item->get_product_id();
                 if ( get_post_meta( $pid, '_securehold_enabled', true ) !== 'yes' ) {
@@ -400,40 +402,49 @@ class Securehold_Config_Resolver {
                     'type_prio'       => self::$type_priority['product_rule'],
                 );
             }
+        }
 
-            // ── MagePeople "Booking and Rental Manager" candidates (opt-in) ──
-            // Skipped entirely for products that already got a product_rule
-            // candidate above — an explicit SecureHold Product Rule always
-            // wins, so there is no need to even build the competing candidate.
-            foreach ( $items as $item ) {
-                $pid = $item->get_product_id();
-                if ( get_post_meta( $pid, '_securehold_enabled', true ) === 'yes' ) {
-                    continue;
-                }
-
-                $mp_settings = self::get_magepeople_settings( $pid );
-                if ( null === $mp_settings ) {
-                    continue;
-                }
-
-                $product = wc_get_product( $pid );
-                $label   = $product ? $product->get_formatted_name() : '#' . $pid;
-                $raw     = $mp_settings['deposit_amount'];
-                $timing  = 'immediate'; // No MagePeople timing signal; used for strategy_prio sort only — build_result() falls back to Global's real timing.
-
-                $candidates[] = array(
-                    'type'            => 'magepeople_deposit',
-                    'id'              => (int) $pid,
-                    'label'           => $label,
-                    'settings'        => $mp_settings,
-                    'amount_resolved' => self::resolve_amount( $raw, $order ),
-                    'amount_raw'      => $raw,
-                    'timing'          => $timing,
-                    'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
-                    'type_prio'       => self::$type_priority['magepeople_deposit'],
-                );
+        // ── MagePeople "Booking and Rental Manager" candidates (FREE, opt-in) ──
+        // Gated only by its own securehold_magepeople_deposit_enabled option,
+        // never by the PRO Rule Engine. Skipped only for products that
+        // actually got a product_rule candidate above (Rule Engine active AND
+        // _securehold_enabled = yes) — an explicit, LIVE SecureHold Product
+        // Rule always wins, so there is no need to even build the competing
+        // candidate. When the Rule Engine is off, _securehold_enabled is inert
+        // leftover data (e.g. PRO deactivated) and must NOT suppress the
+        // MagePeople candidate.
+        foreach ( $items as $item ) {
+            $pid = $item->get_product_id();
+            if ( securehold_rule_engine_enabled() && get_post_meta( $pid, '_securehold_enabled', true ) === 'yes' ) {
+                continue;
             }
 
+            $mp_settings = self::get_magepeople_settings( $pid );
+            if ( null === $mp_settings ) {
+                continue;
+            }
+
+            $product = wc_get_product( $pid );
+            $label   = $product ? $product->get_formatted_name() : '#' . $pid;
+            $raw     = $mp_settings['deposit_amount'];
+            $timing  = 'immediate'; // No MagePeople timing signal; used for strategy_prio sort only — build_result() falls back to Global's real timing.
+
+            $candidates[] = array(
+                'type'            => 'magepeople_deposit',
+                'id'              => (int) $pid,
+                'label'           => $label,
+                'settings'        => $mp_settings,
+                'amount_resolved' => self::resolve_amount( $raw, $order ),
+                'amount_raw'      => $raw,
+                'timing'          => $timing,
+                'strategy_prio'   => isset( self::$strategy_priority[ $timing ] ) ? self::$strategy_priority[ $timing ] : 99,
+                'type_prio'       => self::$type_priority['magepeople_deposit'],
+            );
+        }
+
+        // Category Rule candidates are premium (PRO Rule Engine). Skip
+        // collecting them entirely when the Rule Engine is not active.
+        if ( securehold_rule_engine_enabled() ) {
             // ── Category Rule candidates (deduplicated by term_id) ──
             $all_rules = get_option( 'securehold_category_rules', array() );
             if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {

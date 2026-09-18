@@ -3,18 +3,18 @@
  * Plugin Name:       SecureHold Security Deposit Holds with Stripe for WooCommerce
  * Plugin URI:        https://secureholdwp.com
  * Description:       Automatically create Stripe pre-authorizations (security deposits) for WooCommerce bookings without charging customers. Perfect for vacation rentals, equipment rentals, and service bookings.
- * Version:           3.4.9
+ * Version:           3.4.10
  * Author:            SecureHold WP
  * License:           GPL-2.0+
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
  * Text Domain:       securehold-security-deposit-holds
  * Domain Path:       /languages
  * Requires at least: 6.0
- * Tested up to:      7.0
+ * Tested up to:      7.1
  * Requires PHP:      7.4
  * Requires Plugins:  woocommerce
  * WC requires at least: 5.0
- * WC tested up to:   9.8
+ * WC tested up to:   11.1
  */
 
 if (!defined('ABSPATH')) {
@@ -32,7 +32,7 @@ add_action( 'before_woocommerce_init', function() {
 } );
 
 // Plugin version
-define('SECUREHOLD_VERSION', '3.4.9');
+define('SECUREHOLD_VERSION', '3.4.10');
 
 /**
  * Opt-in usage telemetry endpoint. Never contacted unless an administrator

@@ -15,6 +15,93 @@ if (!class_exists('Securehold_Product_Settings')) {
 // securehold_validate_stripe_key() now lives in includes/helpers.php so the
 // Setup Wizard validates against the same rules as this page.
 
+/**
+ * Normalize a raw tab slug against the same backward-compatibility aliases
+ * used for the page's own ?tab= GET parameter. Shared by the save handler
+ * (validating the submitted "return to" tab) and the page render below, so
+ * the two can never drift apart.
+ *
+ * @param string $tab Raw tab slug (already sanitize_text_field()'d).
+ * @return string Normalized tab slug.
+ */
+function securehold_normalize_settings_tab( $tab ) {
+    if ( $tab === 'product-rules' ) {
+        return 'rule-engine-products';
+    }
+    if ( in_array( $tab, array( 'automation', 'deposits' ), true ) ) {
+        return 'rule-engine-global';
+    }
+    return $tab;
+}
+
+// Resolve the active tab and the tab/sub-tab nav definitions up front — the
+// save handler below needs both to validate the "return to" tab it redirects
+// to after a successful save (see securehold_active_tab hidden field in the
+// form further down).
+$active_tab = isset( $_GET['tab'] ) ? sanitize_text_field( wp_unslash( $_GET['tab'] ) ) : 'connection';
+$active_tab = securehold_normalize_settings_tab( $active_tab );
+
+/**
+ * Base tab definitions for the Settings page.
+ * PRO extends this array via the securehold_settings_tabs filter.
+ *
+ * Array structure per entry:
+ *   'label'       => string  (translated display label)
+ *   'icon'        => string  (dashicons class, e.g. 'dashicons-admin-network')
+ *   'active_keys' => array   (tab slug values that should mark this tab as active)
+ *
+ * @since 4.5.0
+ */
+$base_tabs = array(
+    'connection'    => array(
+        'label'       => __( 'Connection', 'securehold-security-deposit-holds' ),
+        'icon'        => 'dashicons-admin-network',
+        'active_keys' => array( 'connection' ),
+    ),
+    'rule-engine'   => array(
+        'label'       => __( 'Deposit Rules', 'securehold-security-deposit-holds' ),
+        'icon'        => 'dashicons-networking',
+        'active_keys' => array( 'rule-engine', 'rule-engine-global', 'rule-engine-products', 'rule-engine-categories' ),
+    ),
+    'notifications' => array(
+        'label'       => __( 'Notifications', 'securehold-security-deposit-holds' ),
+        'icon'        => 'dashicons-email',
+        'active_keys' => array( 'notifications' ),
+    ),
+    'frontend'      => array(
+        'label'       => __( 'Appearance & Frontend', 'securehold-security-deposit-holds' ),
+        'icon'        => 'dashicons-admin-appearance',
+        'active_keys' => array( 'frontend' ),
+    ),
+);
+
+/**
+ * Filter the Settings page tab definitions.
+ *
+ * PRO uses this to inject additional tabs (Rules, Automation, etc.)
+ * into the nav before it is rendered. Each entry must follow the
+ * same structure as the base tabs above.
+ *
+ * @since 4.5.0
+ * @param array  $tabs        Associative array of tab definitions keyed by tab slug.
+ * @param string $active_tab  Currently active tab key.
+ */
+$tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
+
+/**
+ * Every tab/sub-tab slug a user could legitimately land on, flattened from
+ * $tabs' active_keys (includes anything PRO injects via the filter above).
+ * The save handler whitelists the "return to" tab against this — never
+ * against raw, unchecked POST input — so a save can only ever redirect back
+ * into the Settings page itself.
+ */
+$sh_valid_settings_tabs = array();
+foreach ( $tabs as $sh_tab_def ) {
+    if ( ! empty( $sh_tab_def['active_keys'] ) && is_array( $sh_tab_def['active_keys'] ) ) {
+        $sh_valid_settings_tabs = array_merge( $sh_valid_settings_tabs, $sh_tab_def['active_keys'] );
+    }
+}
+
 // SAVE SETTINGS HANDLER
 if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['securehold_settings_nonce'])), 'securehold_save_settings')) {
     // Defense-in-depth capability check: the settings page menu is already restricted to
@@ -256,7 +343,20 @@ if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_
         }
     }
 
-    $redirect_url = add_query_arg('settings-updated', 'true', wp_get_referer() ?: admin_url('admin.php?page=securehold-settings'));
+    // Return to the exact tab/sub-tab the user saved from, instead of relying
+    // on the browser's Referer header (wp_get_referer()), which is absent
+    // whenever a privacy extension, proxy, or non-standard submission strips
+    // it — silently bouncing the user back to Connection. The submitted value
+    // is whitelisted against $sh_valid_settings_tabs (built above from the
+    // same $tabs the nav renders), never redirected to unchecked.
+    $submitted_tab = isset( $_POST['securehold_active_tab'] ) ? sanitize_text_field( wp_unslash( $_POST['securehold_active_tab'] ) ) : '';
+    $submitted_tab = securehold_normalize_settings_tab( $submitted_tab );
+    $redirect_tab  = in_array( $submitted_tab, $sh_valid_settings_tabs, true ) ? $submitted_tab : 'connection';
+
+    $redirect_url = add_query_arg(
+        array( 'tab' => $redirect_tab, 'settings-updated' => 'true' ),
+        admin_url( 'admin.php?page=securehold-settings' )
+    );
     wp_safe_redirect($redirect_url);
     exit;
 }
@@ -325,66 +425,8 @@ if ($stripe_mode === 'test' && !empty($test_publishable) && !empty($test_secret)
 elseif ($stripe_mode === 'live' && !empty($live_publishable) && !empty($live_secret)) $stripe_status = 'live';
 
 $webhook_url = get_rest_url(null, 'securehold/v1/webhook');
-$active_tab = isset($_GET['tab']) ? sanitize_text_field(wp_unslash($_GET['tab'])) : 'connection';
-
-// Backward compatibility: redirect old tabs to rule engine
-if ( $active_tab === 'product-rules' ) {
-    $active_tab = 'rule-engine-products';
-}
-if ( in_array( $active_tab, array( 'automation', 'deposits' ), true ) ) {
-    $active_tab = 'rule-engine-global';
-}
-// Product/Category Rules sub-tabs are always reachable. When PRO's Rule
-// Engine is not active, they render a locked PRO preview (see below) instead
-// of redirecting away — no PRO logic runs, no settings are read or saved.
-// When PRO is active, its own routing renders the real UI as before.
-
-/**
- * Base tab definitions for the Settings page.
- * PRO extends this array via the securehold_settings_tabs filter.
- *
- * Array structure per entry:
- *   'label'       => string  (translated display label)
- *   'icon'        => string  (dashicons class, e.g. 'dashicons-admin-network')
- *   'active_keys' => array   (tab slug values that should mark this tab as active)
- *
- * @since 4.5.0
- */
-$base_tabs = array(
-    'connection'    => array(
-        'label'       => __( 'Connection', 'securehold-security-deposit-holds' ),
-        'icon'        => 'dashicons-admin-network',
-        'active_keys' => array( 'connection' ),
-    ),
-    'rule-engine'   => array(
-        'label'       => __( 'Deposit Rules', 'securehold-security-deposit-holds' ),
-        'icon'        => 'dashicons-networking',
-        'active_keys' => array( 'rule-engine', 'rule-engine-global', 'rule-engine-products', 'rule-engine-categories' ),
-    ),
-    'notifications' => array(
-        'label'       => __( 'Notifications', 'securehold-security-deposit-holds' ),
-        'icon'        => 'dashicons-email',
-        'active_keys' => array( 'notifications' ),
-    ),
-    'frontend'      => array(
-        'label'       => __( 'Appearance & Frontend', 'securehold-security-deposit-holds' ),
-        'icon'        => 'dashicons-admin-appearance',
-        'active_keys' => array( 'frontend' ),
-    ),
-);
-
-/**
- * Filter the Settings page tab definitions.
- *
- * PRO uses this to inject additional tabs (Rules, Automation, etc.)
- * into the nav before it is rendered. Each entry must follow the
- * same structure as the base tabs above.
- *
- * @since 4.5.0
- * @param array  $tabs        Associative array of tab definitions keyed by tab slug.
- * @param string $active_tab  Currently active tab key.
- */
-$tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
+// $active_tab and $tabs are resolved near the top of this file (before the
+// save handler, which needs them to validate the "return to" tab).
 ?>
 
 <div class="wrap securehold-wrapper securehold-tab-<?php echo esc_attr($active_tab); ?>">
@@ -468,7 +510,8 @@ $tabs = apply_filters( 'securehold_settings_tabs', $base_tabs, $active_tab );
 
     <form method="post" action="" id="securehold-settings-form">
         <?php wp_nonce_field('securehold_save_settings', 'securehold_settings_nonce'); ?>
-        
+        <input type="hidden" name="securehold_active_tab" value="<?php echo esc_attr( $active_tab ); ?>">
+
         <div class="sh-settings-grid">
             
             <div class="sh-settings-main">
