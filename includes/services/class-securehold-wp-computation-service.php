@@ -846,12 +846,11 @@ class Securehold_Deposit_Computation_Service {
             require_once SECUREHOLD_PLUGIN_DIR . 'admin/class-securehold-wp-product-settings.php';
         }
 
-        // Product Rule and Category Rule are premium (PRO Rule Engine) candidates.
-        // When the Rule Engine is not active, skip straight to Global — even if
-        // legacy rule data still exists in the database (e.g. PRO deactivated).
-        if ( ! securehold_rule_engine_enabled() ) {
-            return self::build_item_result_global( $order );
-        }
+        // Product Rule and Category Rule are premium (PRO Rule Engine) candidates,
+        // gated below. MagePeople is FREE — gated only by its own
+        // securehold_magepeople_deposit_enabled option, never by the Rule
+        // Engine — mirroring Securehold_Config_Resolver::resolve_for_product().
+        $rule_engine_on = securehold_rule_engine_enabled();
 
         // ── V2 + Highest Deposit Wins: collect ALL candidates for this item ──
         if ( 'v2' === $engine && 'highest_deposit_wins' === $policy ) {
@@ -859,7 +858,7 @@ class Securehold_Deposit_Computation_Service {
 
             // Product rule candidate.
             $product_enabled = get_post_meta( $product_id, '_securehold_enabled', true );
-            if ( $product_enabled === 'yes' ) {
+            if ( $rule_engine_on && $product_enabled === 'yes' ) {
                 $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
                 if ( ! empty( $product_timing ) ) {
                     $settings = Securehold_Product_Settings::get_settings( $product_id );
@@ -876,8 +875,29 @@ class Securehold_Deposit_Computation_Service {
                 }
             }
 
-            // Category rule candidates.
-            $all_rules = get_option( 'securehold_category_rules', array() );
+            // MagePeople "Booking and Rental Manager" candidate (opt-in bridge,
+            // FREE — independent of the Rule Engine). Skipped when this item
+            // already has a product_rule candidate above — mirrors
+            // Securehold_Config_Resolver::collect_all_candidates().
+            if ( ! $rule_engine_on || $product_enabled !== 'yes' ) {
+                $mp_settings = Securehold_Config_Resolver::get_magepeople_settings( $product_id );
+                if ( null !== $mp_settings ) {
+                    $raw    = $mp_settings['deposit_amount'];
+                    $timing = 'immediate'; // No MagePeople timing signal; used for strategy_prio sort only.
+                    $candidates[] = array(
+                        'type'            => 'magepeople_deposit',
+                        'id'              => $product_id,
+                        'label'           => wc_get_product( $product_id ) ? wc_get_product( $product_id )->get_name() : '#' . $product_id,
+                        'settings'        => $mp_settings,
+                        'amount_resolved' => self::resolve_amount( $raw, $order ),
+                        'strategy_prio'   => isset( $strategy_table[ $timing ] ) ? $strategy_table[ $timing ] : 99,
+                        'type_prio'       => $type_priority['magepeople_deposit'],
+                    );
+                }
+            }
+
+            // Category rule candidates — premium (PRO Rule Engine).
+            $all_rules = $rule_engine_on ? get_option( 'securehold_category_rules', array() ) : array();
             if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
                 $terms = wp_get_object_terms( $product_id, 'product_cat', array(
                     'fields'  => 'ids',
@@ -934,9 +954,9 @@ class Securehold_Deposit_Computation_Service {
             return self::build_item_result( $winner['type'], $winner['id'], $winner['label'], $winner['settings'], $order );
         }
 
-        // ── Priority Chain (legacy + V2): Product > Category > Global ──
+        // ── Priority Chain (legacy + V2): Product > MagePeople > Category > Global ──
         $product_enabled = get_post_meta( $product_id, '_securehold_enabled', true );
-        if ( $product_enabled === 'yes' ) {
+        if ( $rule_engine_on && $product_enabled === 'yes' ) {
             $product_timing = get_post_meta( $product_id, '_securehold_capture_timing', true );
             if ( ! empty( $product_timing ) ) {
                 $settings = Securehold_Product_Settings::get_settings( $product_id );
@@ -944,8 +964,16 @@ class Securehold_Deposit_Computation_Service {
             }
         }
 
-        // Check category rules.
-        $all_rules = get_option( 'securehold_category_rules', array() );
+        // MagePeople "Booking and Rental Manager" (opt-in bridge, FREE —
+        // independent of the Rule Engine). Only reached when no product rule
+        // matched above — mirrors Securehold_Config_Resolver::resolve_for_product().
+        $mp_settings = Securehold_Config_Resolver::get_magepeople_settings( $product_id );
+        if ( null !== $mp_settings ) {
+            return self::build_item_result( 'magepeople_deposit', $product_id, wc_get_product( $product_id ) ? wc_get_product( $product_id )->get_name() : '#' . $product_id, $mp_settings, $order );
+        }
+
+        // Check category rules — premium (PRO Rule Engine).
+        $all_rules = $rule_engine_on ? get_option( 'securehold_category_rules', array() ) : array();
         if ( is_array( $all_rules ) && ! empty( $all_rules ) ) {
             $terms = wp_get_object_terms( $product_id, 'product_cat', array(
                 'fields'  => 'ids',
