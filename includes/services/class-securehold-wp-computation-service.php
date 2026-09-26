@@ -190,7 +190,17 @@ class Securehold_Deposit_Computation_Service {
 
         $mode = get_option( 'securehold_aggregation_mode', 'per_order' );
 
-        if ( 'per_item_aggregated' === $mode ) {
+        // Booking Multi-Hold ("one booking = one security deposit") creates
+        // one hold per line item at order time — each resolving its own
+        // Product/Category/Global config via resolve_item_config(), the same
+        // per-item resolution compute_for_cart_per_item() already performs
+        // for the unrelated per_item_aggregated setting below. The checkout
+        // preview must sum the same way here too, or it silently shows only
+        // one winning item's amount instead of the order's real total
+        // exposure. This is a preview only — no Hold Group row is created.
+        $booking_multi_hold_active = class_exists( 'Securehold_Multi_Hold' ) && Securehold_Multi_Hold::may_create_multiple_groups();
+
+        if ( 'per_item_aggregated' === $mode || $booking_multi_hold_active ) {
             return self::compute_for_cart_per_item( $cart_items );
         }
 
@@ -832,13 +842,20 @@ class Securehold_Deposit_Computation_Service {
      *   - highest_deposit_wins: all candidates compete on amount.
      *
      * @since 5.2.0 Added $policy and $engine parameters for V2 support.
+     * @since 1.4.0 (Multi-Hold engine, Booking Integrations increment) Made
+     *              public. Visibility only — no behaviour change. This is
+     *              the one correct reuse point for resolving Product/
+     *              Category/Global for a SINGLE order item independent of
+     *              the order's own aggregation mode, which a Booking
+     *              Grouping Policy needs (one booking = one order item = its
+     *              own Hold Group) without duplicating the Rule Engine.
      * @param int      $product_id
      * @param WC_Order $order
      * @param string   $policy 'priority_chain' | 'highest_deposit_wins'
      * @param string   $engine 'legacy' | 'v2'
      * @return array Config Resolver result structure.
      */
-    private static function resolve_item_config( $product_id, $order, $policy = 'priority_chain', $engine = 'legacy' ) {
+    public static function resolve_item_config( $product_id, $order, $policy = 'priority_chain', $engine = 'legacy' ) {
         $strategy_table = self::get_strategy_priority();
         $type_priority  = Securehold_Config_Resolver::get_type_priority();
 
