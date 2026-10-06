@@ -31,6 +31,12 @@
  *   'status_label'          => string|null  Override for the status badge text.
  *   'config_note'           => string|null  Short note shown under the card
  *                                       (e.g. what capability is/isn't active).
+ *   'hide_capabilities'     => bool     True for a card that is not a Hold Group
+ *                                       source (e.g. an external link): the
+ *                                       plugin-detected and Multi-Hold status
+ *                                       lines are not rendered.
+ *   'cta'                   => array|null  External link button:
+ *                                       array( 'label' => string, 'url' => string ).
  *
  * @package SecureHold
  * @since   3.5.0 (WooCommerce Native Multi-Hold / Integrations page)
@@ -69,6 +75,8 @@ class Securehold_Integrations_Registry {
                 'status'             => 'available',
                 'status_label'       => null,
                 'config_note'        => null,
+                'hide_capabilities'  => false,
+                'cta'                => null,
             ) );
         }
 
@@ -158,6 +166,26 @@ class Securehold_Integrations_Registry {
             'grouping_source_key' => 'booking_activities',
             'status'             => 'coming_soon',
             'status_label'       => __( 'Coming soon', 'securehold-security-deposit-holds' ),
+        );
+
+        // SecureHold Stripe App — optional, external. No install detection:
+        // the app has no backend and WordPress cannot know whether it is
+        // installed in the merchant's Stripe account.
+        $integrations[] = array(
+            'slug'              => 'stripe-app',
+            'name'              => __( 'SecureHold for Stripe Dashboard', 'securehold-security-deposit-holds' ),
+            'description'       => __( 'View and manage SecureHold security deposits directly from the Stripe Dashboard. SecureHold works without it.', 'securehold-security-deposit-holds' ),
+            'is_native'         => false,
+            'plugin_detected'   => null,
+            'tier'              => 'free',
+            'multi_hold_capable' => false,
+            'status'            => 'available',
+            'status_label'      => __( 'Optional', 'securehold-security-deposit-holds' ),
+            'hide_capabilities' => true,
+            'cta'               => array(
+                'label' => __( 'Install Stripe App', 'securehold-security-deposit-holds' ),
+                'url'   => SECUREHOLD_WP_URL_STRIPE_APP,
+            ),
         );
 
         return $integrations;

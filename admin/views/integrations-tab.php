@@ -65,6 +65,7 @@ $sh_status_badge = array(
                 <span class="sh-badge <?php echo esc_attr( $badge['class'] ); ?>"><?php echo esc_html( $badge_label ); ?></span>
             </div>
 
+            <?php if ( empty( $integration['hide_capabilities'] ) ) : ?>
             <div style="margin-top:10px; display:flex; flex-wrap:wrap; gap: 1.5rem; font-size: 12px; color: var(--sh-gray-600);">
                 <?php if ( null !== $integration['plugin_detected'] ) : ?>
                 <span>
@@ -91,9 +92,19 @@ $sh_status_badge = array(
                     <?php endif; ?>
                 </span>
             </div>
+            <?php endif; ?>
 
             <?php if ( ! empty( $integration['config_note'] ) ) : ?>
             <p class="description" style="margin-top:8px;"><?php echo esc_html( $integration['config_note'] ); ?></p>
+            <?php endif; ?>
+
+            <?php if ( ! empty( $integration['cta']['url'] ) && ! empty( $integration['cta']['label'] ) ) : ?>
+            <div style="margin-top:12px;">
+                <a href="<?php echo esc_url( $integration['cta']['url'] ); ?>" class="sh-btn sh-btn-secondary" target="_blank" rel="noopener">
+                    <span class="dashicons dashicons-external" style="font-size:16px; width:16px; height:16px; vertical-align:middle;"></span>
+                    <?php echo esc_html( $integration['cta']['label'] ); ?>
+                </a>
+            </div>
             <?php endif; ?>
 
             <?php if ( ! empty( $integration['toggle'] ) ) : ?>

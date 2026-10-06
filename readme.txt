@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.5.0
+Stable tag: 3.5.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -59,10 +59,16 @@ SecureHold never charges anything at checkout. If you're looking for a plugin th
 
 **Day-to-day management**
 
-* Capture any amount up to what was authorized, or release the hold
-* Deposits list and detail view with a detailed status timeline
+* Capture the full amount or part of it (up to what was authorized), or release the hold
+* Deposits list and detail view with a detailed status timeline and the configuration applied to each hold
 * WooCommerce order integration (metabox actions)
 * Customer-facing "My Deposits" page in My Account
+
+**Integrations**
+
+* Settings > Integrations shows what SecureHold works with and the status of each integration
+* Optional Booking and Rental Manager (MagePeople) bridge: reuse a rent item's fixed security deposit amount (opt-in, fixed amounts only)
+* Booking Activities: coming soon, not available yet
 
 **Automation**
 
@@ -82,6 +88,7 @@ SecureHold never charges anything at checkout. If you're looking for a plugin th
 Upgrade to PRO to unlock:
 
 * Per-product and per-category deposit rules
+* WooCommerce Native Multi-Hold: set Hold Structure to Multiple Hold Groups to place one independent hold per eligible order item, each captured or released on its own. Optional and off by default. Without PRO, SecureHold keeps a single hold per order (Per Item Aggregated adds the items into that one hold)
 * Live rule simulator: preview which rule applies before checkout
 * Delayed, Scheduled, and By-Status timing strategies
 * Full email branding (logo, colors, footer text)
@@ -151,7 +158,7 @@ Yes, it's required. SecureHold builds on top of it to add holds. It doesn't repl
 
 = Does this work with WooCommerce Bookings or other booking plugins? =
 
-SecureHold works at the order level, so it fits most WooCommerce order flows, including bookings. We haven't tested every third-party booking plugin individually, so test your specific setup in Stripe test mode first.
+SecureHold works at the order level, so it fits most WooCommerce order flows, including bookings. We haven't tested every third-party booking plugin individually (a bridge for Booking and Rental Manager by MagePeople is included; Booking Activities is coming soon), so test your specific setup in Stripe test mode first.
 
 = Is it compatible with High-Performance Order Storage (HPOS)? =
 
@@ -238,6 +245,12 @@ When the plugin is deactivated, an optional feedback form appears in the WordPre
 
 == Changelog ==
 
+= 3.5.1 =
+
+* Added: the optional SecureHold Stripe App on Settings > Integrations. SecureHold works without it.
+* Added: an optional Stripe App suggestion on the final step of the setup wizard.
+* Added: a direct link to install SecureHold Security Deposits from the Stripe App Marketplace.
+
 = 3.5.0 =
 
 * Added: WooCommerce Native Multi-Hold. With SecureHold PRO active, an order can now produce one independent security deposit hold per eligible order item (Hold Structure: Multiple Hold Groups, Grouping source: WooCommerce Native) instead of a single hold per order. Existing single-hold orders and installs are unaffected unless this is explicitly enabled.
@@ -263,17 +276,17 @@ When the plugin is deactivated, an optional feedback form appears in the WordPre
 
 = 3.4.9 =
 
-* Added: contextual, clearly-labeled previews of SecureHold PRO features in the FREE admin interface (Deposit Rules, Notifications, Tools, the deposit simulator, and Logs) — informational only, so FREE users can see what PRO adds without any PRO logic, settings, or interactive controls in FREE itself.
-* Added: optional integration with Booking and Rental Manager - MagePeople to reuse a Rent Item's fixed security deposit amount for SecureHold's own hold, and to prevent MagePeople from also adding that deposit to the WooCommerce payable total when enabled. Opt-in and disabled by default (Settings > Deposit Rules > Third-Party Compatibility). Fixed amounts only in this version — percentage-type MagePeople deposits are not supported and are safely ignored, falling back to your existing Category or Global deposit rules.
+* Added: contextual, clearly-labeled previews of SecureHold PRO features in the FREE admin interface (Deposit Rules, Notifications, Tools, the deposit simulator, and Logs), informational only, so FREE users can see what PRO adds without any PRO logic, settings, or interactive controls in FREE itself.
+* Added: optional integration with Booking and Rental Manager - MagePeople to reuse a Rent Item's fixed security deposit amount for SecureHold's own hold, and to prevent MagePeople from also adding that deposit to the WooCommerce payable total when enabled. Opt-in and disabled by default (Settings > Deposit Rules > Third-Party Compatibility). Fixed amounts only in this version; percentage-type MagePeople deposits are not supported and are safely ignored, falling back to your existing Category or Global deposit rules.
 
 = 3.4.8 =
 
-* Added: optional, privacy-conscious usage telemetry to help us understand real-world SecureHold usage and improve the plugin. Off by default — enable it from Connection settings ("Share usage data") if you'd like to help; you can turn it off again at any time. See External Services above for exactly what is and isn't sent.
+* Added: optional, privacy-conscious usage telemetry to help us understand real-world SecureHold usage and improve the plugin. Off by default; enable it from Connection settings ("Share usage data") if you'd like to help; you can turn it off again at any time. See External Services above for exactly what is and isn't sent.
 * Improvement: Support Bundle redaction now also covers WordPress and WooCommerce session cookies, as a second line of defense on top of the existing API key and token protections.
 
 = 3.4.7 =
 
-* Improvement: the Export Support Bundle tool (Tools > System) now includes a License section when SecureHold PRO is installed — status, plan, last check time, and details of the last activation or check attempt (HTTP status, connection errors) — so a licensing issue can be diagnosed from the bundle alone.
+* Improvement: the Export Support Bundle tool (Tools > System) now includes a License section when SecureHold PRO is installed: status, plan, last check time, and details of the last activation or check attempt (HTTP status, connection errors), so a licensing issue can be diagnosed from the bundle alone.
 
 = 3.4.6 =
 
@@ -301,7 +314,7 @@ When the plugin is deactivated, an optional feedback form appears in the WordPre
 
 = 3.4.3 =
 
-* Fix: product and category deposit rules created by the Rule Engine no longer stay active after the Rule Engine becomes unavailable — deposit calculation now correctly falls back to the global rule in that case.
+* Fix: product and category deposit rules created by the Rule Engine no longer stay active after the Rule Engine becomes unavailable: deposit calculation now correctly falls back to the global rule in that case.
 * Fix: existing product and category rules are preserved and automatically resume being applied once the Rule Engine is available again; no rule data is lost.
 * Removed: the legacy per-product "Security Deposit" tab on the WooCommerce product edit screen, which had no effect on the deposit amount actually applied at checkout.
 * Fix: the Capture button on the WooCommerce order edit screen (classic and HPOS) now correctly opens the capture dialog; it previously had no effect.
