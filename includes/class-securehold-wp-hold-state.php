@@ -120,7 +120,17 @@ class Securehold_Hold_State {
         }
 
         if ( class_exists( 'SecureHold_DB' ) ) {
-            SecureHold_DB::update_hold( $hold->id, $fields );
+            if ( $from !== $to && method_exists( 'SecureHold_DB', 'update_hold_if_status' ) ) {
+                // A real change of status is a compare-and-swap on the status this call read.
+                // Cron, webhook and admin can reach the same hold together; only the one whose
+                // UPDATE matches applies, so notes and emails are emitted once.
+                if ( ! SecureHold_DB::update_hold_if_status( $hold->id, $fields, $from ) ) {
+                    self::log( "Hold state: skipped, lost the race {$from} -> {$to}", $hold, $from, $to, $source, 'debug' );
+                    return self::result( false, $from, $to, 'raced' );
+                }
+            } else {
+                SecureHold_DB::update_hold( $hold->id, $fields );
+            }
         }
 
         self::project( $hold->order_id, $to, isset( $fields['captured_amount'] ) ? $fields['captured_amount'] : null );

@@ -174,7 +174,17 @@ class Securehold_Booking_Integration_Manager {
         $group_key = 'bk:' . $provider . ':' . $booking_id;
 
         if ( $hold->status === 'scheduled' && $new_timestamp !== null && class_exists( 'Securehold_Scheduler' ) ) {
-            Securehold_Scheduler::reschedule_hold( (int) $order_id, (int) $new_timestamp, $group_key );
+            if ( ! Securehold_Scheduler::reschedule_hold( (int) $order_id, (int) $new_timestamp, $group_key ) ) {
+                // WordPress refused the new event; the row and its metadata must keep
+                // describing the event that is (or is not) actually pending.
+                if ( function_exists( 'securehold_log' ) ) {
+                    securehold_log( 'Booking Integrations: reschedule refused by WordPress — hold left unchanged', array(
+                        'order_id'  => $order_id,
+                        'group_key' => $group_key,
+                    ), 'warning' );
+                }
+                return;
+            }
             if ( class_exists( 'SecureHold_DB' ) ) {
                 // scheduled_for drives the actual cron re-fire and was already
                 // correct; the diagnostic-only metadata JSON (admin display,

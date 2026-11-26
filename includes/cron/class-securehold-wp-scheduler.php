@@ -163,12 +163,57 @@ class Securehold_Scheduler {
     }
 
     /**
+     * Move a hold to a terminal state on the auto-release path through
+     * Securehold_Hold_State, the one place a deposit changes state, so the
+     * order meta _securehold_deposit_status is projected like on the admin and
+     * webhook paths and only one of several concurrent callers applies.
+     *
+     * Before 3.5.4 this path wrote the holds table directly: the order kept
+     * reading "authorized" after the hold was released, and a repeated or
+     * concurrent call repeated the note, the emails and released_at.
+     *
+     * @since 3.5.4
+     *
+     * @param object   $hold        Fresh hold row.
+     * @param string   $to          'released' or 'captured'.
+     * @param string   $note        Hold note stored when the transition applies.
+     * @param int|null $occurred_at Moment Stripe reports, when it gives one.
+     * @return bool True when this call moved the state (it may then write notes and send emails).
+     */
+    private static function settle_auto_release_state($hold, $to, $note, $occurred_at = null) {
+        if (class_exists('Securehold_Hold_State')) {
+            $result = Securehold_Hold_State::transition($hold, $to, array('source' => 'scheduler', 'occurred_at' => $occurred_at));
+            if (empty($result['applied'])) {
+                return false;
+            }
+            SecureHold_DB::update_hold($hold->id, array('notes' => $note));
+            return true;
+        }
+
+        // Older installs without the state helper: previous behaviour.
+        $fields = array('status' => $to, 'notes' => $note);
+        if ('released' === $to) {
+            $fields['released_at'] = current_time('mysql');
+        }
+        SecureHold_DB::update_hold($hold->id, $fields);
+        return true;
+    }
+
+    /**
      * Release a single hold: cancel on Stripe, update DB, notify.
      *
+     * Serialised per hold with the same terminal lock as the admin capture and
+     * release, so a cron run, a webhook and an admin click on the same hold
+     * contend instead of all reaching Stripe. The hold is re-read by its id
+     * under the lock; one that is no longer authorized is left alone without a
+     * Stripe call. A hold is marked released only when Stripe confirms the
+     * PaymentIntent is canceled.
+     *
      * @since 2.0.0
+     * @since 3.5.4 Terminal lock, re-read under the lock, Stripe status confirmed, state through Securehold_Hold_State.
      *
      * @param object $hold  Database row from securehold_holds.
-     * @return bool          True on success, false on failure.
+     * @return bool          True on success, false on failure or when nothing was released.
      */
     public function release_single_hold($hold) {
         $intent_id = $hold->intent_id;
@@ -182,6 +227,48 @@ class Securehold_Scheduler {
             return false;
         }
 
+        $terminal_token = self::acquire_terminal_lock($order_id, $hold->id);
+        if ($terminal_token === false) {
+            // Another release or capture is running for this very hold; the next run will see its result.
+            if (function_exists('securehold_log')) {
+                securehold_log('Auto-release: terminal operation already in progress, skipped', array('order_id' => $order_id, 'hold_id' => $hold->id), 'debug');
+            }
+            return false;
+        }
+
+        try {
+            return $this->release_single_hold_locked($hold);
+        } finally {
+            self::release_terminal_lock($order_id, $terminal_token, $hold->id);
+        }
+    }
+
+    /**
+     * The body of release_single_hold(), run while holding the terminal lock.
+     *
+     * @since 3.5.4
+     *
+     * @param object $hold Hold row as selected by the caller (may be stale).
+     * @return bool
+     */
+    private function release_single_hold_locked($hold) {
+        // Re-read by this hold's own id: it may have been released, captured or cancelled since it was selected.
+        if (method_exists('SecureHold_DB', 'get_hold')) {
+            $fresh = SecureHold_DB::get_hold($hold->id);
+            if ($fresh) {
+                $hold = $fresh;
+            }
+        }
+        $intent_id = $hold->intent_id;
+        $order_id = $hold->order_id;
+
+        if ($hold->status !== 'authorized') {
+            if (function_exists('securehold_log')) {
+                securehold_log('Auto-release: skipped, hold is no longer authorized', array('order_id' => $order_id, 'hold_id' => $hold->id, 'status' => $hold->status), 'debug');
+            }
+            return 'released' === $hold->status;
+        }
+
         // Cancel on Stripe
         $result = SecureHold_Stripe::cancel_payment_intent($intent_id);
 
@@ -190,20 +277,13 @@ class Securehold_Scheduler {
 
             // If already canceled on Stripe, just update our DB
             if ($error_code === 'already_canceled') {
-                SecureHold_DB::update_hold($hold->id, array(
-                    'status' => 'released',
-                    'released_at' => current_time('mysql'),
-                    'notes' => __('Auto-released (already canceled on Stripe).', 'securehold-security-deposit-holds')
-                ));
+                self::settle_auto_release_state($hold, 'released', __('Auto-released (already canceled on Stripe).', 'securehold-security-deposit-holds'));
                 return true;
             }
 
             // If already captured, mark accordingly
             if ($error_code === 'already_captured') {
-                SecureHold_DB::update_hold($hold->id, array(
-                    'status' => 'captured',
-                    'notes' => __('Was already captured on Stripe when auto-release attempted.', 'securehold-security-deposit-holds')
-                ));
+                self::settle_auto_release_state($hold, 'captured', __('Was already captured on Stripe when auto-release attempted.', 'securehold-security-deposit-holds'));
                 return false;
             }
 
@@ -226,19 +306,36 @@ class Securehold_Scheduler {
             return false;
         }
 
-        // Success: update DB
-        SecureHold_DB::update_hold($hold->id, array(
-            'status' => 'released',
-            'released_at' => current_time('mysql'),
-            'notes' => __('Automatically released before Stripe expiration.', 'securehold-security-deposit-holds')
-        ));
+        // A hold is released only when Stripe says the PaymentIntent is canceled.
+        if (!is_object($result) || !isset($result->status) || 'canceled' !== $result->status) {
+            if (function_exists('securehold_log')) {
+                securehold_log('Auto-release: Stripe did not confirm the cancellation', array(
+                    'order_id' => $order_id,
+                    'intent_id' => $intent_id,
+                    'stripe_status' => (is_object($result) && isset($result->status)) ? (string) $result->status : 'unknown',
+                ), 'error');
+            }
+            $order = wc_get_order($order_id);
+            if ($order) {
+                $order->add_order_note('SecureHold WP: Auto-release not confirmed by Stripe - the deposit was left as it was.');
+            }
+            return false;
+        }
+
+        // Success: update DB and the order projection through the single state helper.
+        // When another caller already finalised this hold the transition does not
+        // apply: no second note, no second email, no rewritten timestamp.
+        $occurred_at = isset($result->canceled_at) ? (int) $result->canceled_at : null;
+        if (!self::settle_auto_release_state($hold, 'released', __('Automatically released at its auto-release deadline.', 'securehold-security-deposit-holds'), $occurred_at)) {
+            return true;
+        }
 
         // Add order note
         $order = wc_get_order($order_id);
         if ($order) {
             $formatted_amount = wc_price($hold->amount, array('currency' => $hold->currency));
             $order->add_order_note(sprintf(
-                'SecureHold WP: Security deposit of %s automatically released (Stripe authorization expired).',
+                'SecureHold WP: Security deposit of %s automatically released (auto-release deadline reached).',
                 wp_strip_all_tags($formatted_amount)
             ));
         }
@@ -278,13 +375,29 @@ class Securehold_Scheduler {
      * @return void
      */
     public function execute_force_hold($order_id, $group_key = null) {
+        // An integration vetoed automatic creation (see the securehold_block_automatic_hold
+        // filter): do not even flip the order to "executing".
+        if ( self::is_automatic_creation_blocked( $order_id, $group_key ) ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Cron: deferred hold skipped (automatic hold creation blocked by an integration)', array( 'order_id' => $order_id, 'group_key' => $group_key, 'event_consumed' => true ), 'info' );
+            }
+            return;
+        }
+
         // Downgrade safety: a deferred hold scheduled by PRO must not run in FREE if PRO
         // automations are no longer active. Skip cleanly without touching the DB row or
         // calling Stripe, so it can be re-processed if PRO is re-enabled.
         $sh_saved_strategy = '';
         $sh_order          = wc_get_order( $order_id );
+
+        // The order was permanently deleted: no hold can be created for it (the
+        // creation path refuses it below). Say so, and do not write the row note
+        // "creating hold now" or the 'executing' meta further down, which would
+        // claim the opposite. The pending event is already consumed.
         if ( $sh_order ) {
             $sh_saved_strategy = $sh_order->get_meta( '_securehold_timing_strategy', true );
+        } elseif ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Cron: deferred hold skipped (the order no longer exists)', array( 'order_id' => $order_id, 'group_key' => $group_key ), 'info' );
         }
         if ( ! $sh_saved_strategy ) {
             $sh_saved_strategy = get_post_meta( $order_id, '_securehold_timing_strategy', true );
@@ -309,7 +422,7 @@ class Securehold_Scheduler {
         // row, never an arbitrary one of the order.
         if (class_exists('SecureHold_DB')) {
             $existing = SecureHold_DB::get_hold_for_group($order_id, $group_key);
-            if ($existing && $existing->status === 'scheduled') {
+            if ($existing && $existing->status === 'scheduled' && $sh_order) {
                 SecureHold_DB::update_hold($existing->id, array(
                     'notes' => __('Cron triggered — creating hold now...', 'securehold-security-deposit-holds'),
                 ));
@@ -324,6 +437,42 @@ class Securehold_Scheduler {
         }
 
         $this->create_hold_for_order($order_id, true, $group_key);
+
+        self::log_consumed_without_hold( $order_id, $group_key );
+    }
+
+    /**
+     * After the cron callback ran: if the placeholder is still Scheduled with no
+     * PaymentIntent, the (single-use) event is gone and no hold exists. The
+     * creation path answers "true" for several benign skips (creation lock held,
+     * already handled in this request, blocked by an integration), which made
+     * this outcome invisible. Logging only: nothing is rescheduled or retried.
+     *
+     * @since 3.5.4
+     *
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return void
+     */
+    private static function log_consumed_without_hold( $order_id, $group_key ) {
+        if ( ! class_exists( 'SecureHold_DB' ) || ! function_exists( 'securehold_log' ) ) {
+            return;
+        }
+        $row = SecureHold_DB::get_hold_for_group( $order_id, $group_key );
+        if ( ! $row || 'scheduled' !== $row->status ) {
+            return;
+        }
+        $intent = isset( $row->intent_id ) ? (string) $row->intent_id : '';
+        if ( 0 === strpos( $intent, 'pi_' ) || 0 === strpos( $intent, 'seti_' ) ) {
+            return;
+        }
+        $order = function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : null;
+        securehold_log( 'Cron: the scheduled event ran but no hold was created — the event is consumed and the deposit is still Scheduled with no pending event', array(
+            'order_id'     => $order_id,
+            'group_key'    => $group_key,
+            'order_status' => $order ? $order->get_status() : null,
+            'next_event'   => (bool) self::find_scheduled_hold( $order_id, $group_key ),
+        ), 'warning' );
     }
 
     /**
@@ -367,21 +516,199 @@ class Securehold_Scheduler {
      * already guards its own wp_schedule_single_event() call: only if no
      * event with these exact args is pending yet.
      *
+     * Return contract (unchanged, callers depend on it): true once the
+     * scheduling call has been made, false only when an event with these exact
+     * args was already pending. It is NOT a success flag — a failed
+     * wp_schedule_single_event() still returns true here. The real result is
+     * recorded in the SecureHold log instead (observability only, no retry):
+     *
+     *   - "event scheduled"          wp_schedule_single_event() did not report a failure.
+     *   - "event NOT scheduled"      it returned false or a WP_Error (a
+     *                                pre_schedule_event veto, a failed write of
+     *                                the cron option, an invalid timestamp).
+     *   - "already pending"          the guard above skipped the call.
+     *
+     * The log deliberately does not re-read the cron option afterwards: an
+     * event due now can legitimately be picked up and removed by a concurrent
+     * cron request before any such check, so "missing afterwards" is not
+     * evidence of a failure. Only the call's own result is.
+     *
      * @since 1.4.0 (Multi-Hold engine, scheduling increment)
      *
      * @param int         $timestamp
      * @param int         $order_id
      * @param string|null $group_key
-     * @return bool  True when scheduled, false when one already existed.
+     * @return bool  True when the scheduling call was made, false when one already existed.
      */
     public static function schedule_hold_event( $timestamp, $order_id, $group_key = null ) {
+        // Contract unchanged: true once the scheduling call was made (whatever
+        // WordPress answered), false only when an event was already pending.
+        // Callers that must know what WordPress really answered use
+        // schedule_hold_event_checked().
+        return 'already_pending' !== self::schedule_hold_event_checked( $timestamp, $order_id, $group_key );
+    }
+
+    /**
+     * Same scheduling as schedule_hold_event(), but reports what happened.
+     *
+     * Performs exactly the same single wp_schedule_single_event() call (no
+     * retry, no second attempt) and returns the outcome instead of folding
+     * it into a boolean:
+     *
+     *   'scheduled'          WordPress accepted the event.
+     *   'already_pending'    An event for this (order_id, group_key) exists; nothing was called.
+     *   'duplicate_rejected' WordPress refused because an identical event is pending
+     *                        within ten minutes of the requested time. An event exists.
+     *   'failed'             WordPress returned false or a WP_Error: NO event was
+     *                        persisted by this call.
+     *
+     * @since 3.5.4
+     *
+     * @param int         $timestamp
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return string One of the outcomes above.
+     */
+    public static function schedule_hold_event_checked( $timestamp, $order_id, $group_key = null ) {
         if ( self::find_scheduled_hold( $order_id, $group_key ) ) {
-            return false;
+            self::log_schedule_result( 'already_pending', $timestamp, $order_id, $group_key );
+            return 'already_pending';
         }
 
-        wp_schedule_single_event( $timestamp, 'securehold_trigger_scheduled_hold', self::scheduled_hold_args( $order_id, $group_key ) );
+        // $wp_error = true only changes how a failure is reported (WP_Error
+        // instead of false) so its code and message can be logged; the
+        // scheduling behavior itself is identical. Ignored by WordPress < 5.7.
+        $result = wp_schedule_single_event( $timestamp, 'securehold_trigger_scheduled_hold', self::scheduled_hold_args( $order_id, $group_key ), true );
 
-        return true;
+        // Only an explicit false or a WP_Error is a failure. WordPress < 5.1
+        // returned nothing on success, so a non-false, non-error value is not one.
+        $failed = ( false === $result ) || ( $result instanceof WP_Error );
+
+        self::log_schedule_result( $failed ? 'failed' : 'scheduled', $timestamp, $order_id, $group_key, $result );
+
+        if ( ! $failed ) {
+            return 'scheduled';
+        }
+
+        return ( $result instanceof WP_Error && 'duplicate_event' === $result->get_error_code() ) ? 'duplicate_rejected' : 'failed';
+    }
+
+    /**
+     * Make a scheduling failure visible on the order, and clear that signal
+     * once the event is known to exist.
+     *
+     * Order meta and an order note only: no deposit state changes, no Stripe,
+     * no scheduling. The meta (_securehold_schedule_failed, keyed by group)
+     * records that WordPress refused the event, until one exists again.
+     *
+     * @since 3.5.4
+     *
+     * @param int|WC_Order $order     Order or order id.
+     * @param string|null  $group_key Null for the default group.
+     * @param string       $outcome   Result of schedule_hold_event_checked() / reschedule.
+     * @param string       $origin    Short label of the calling path.
+     * @return void
+     */
+    public static function note_schedule_outcome( $order, $group_key, $outcome, $origin ) {
+        if ( ! function_exists( 'wc_get_order' ) ) {
+            return;
+        }
+        $order = is_object( $order ) ? $order : wc_get_order( (int) $order );
+        if ( ! $order ) {
+            return;
+        }
+
+        $key   = ( null === $group_key || '' === (string) $group_key ) ? '_default' : (string) $group_key;
+        $flags = $order->get_meta( '_securehold_schedule_failed', true );
+        $flags = is_array( $flags ) ? $flags : array();
+
+        if ( 'failed' !== $outcome ) {
+            if ( isset( $flags[ $key ] ) && in_array( $outcome, array( 'scheduled', 'already_pending', 'duplicate_rejected' ), true ) ) {
+                unset( $flags[ $key ] );
+                if ( $flags ) {
+                    $order->update_meta_data( '_securehold_schedule_failed', $flags );
+                } else {
+                    $order->delete_meta_data( '_securehold_schedule_failed' );
+                }
+                $order->save();
+            }
+            return;
+        }
+
+        // Repeated failures for the same group update the flag but do not pile up
+        // order notes: the first note already says the deposit will not run on its own.
+        $already       = isset( $flags[ $key ] );
+        $flags[ $key ] = array(
+            'at'     => time(),
+            'origin' => (string) $origin,
+            'count'  => $already ? (int) ( isset( $flags[ $key ]['count'] ) ? $flags[ $key ]['count'] : 1 ) + 1 : 1,
+        );
+        $order->update_meta_data( '_securehold_schedule_failed', $flags );
+        if ( ! $already ) {
+            $order->add_order_note( __( 'SecureHold WP: the scheduled security deposit could not be registered with WordPress cron. It will not run on its own. See the SecureHold logs.', 'securehold-security-deposit-holds' ) );
+        }
+        $order->save();
+    }
+
+    /**
+     * Record the outcome of one schedule_hold_event() call. Logging only.
+     *
+     * @param string                $outcome   'scheduled' | 'failed' | 'already_pending'.
+     * @param int                   $timestamp Requested run time.
+     * @param int                   $order_id
+     * @param string|null           $group_key
+     * @param bool|WP_Error|null    $result    Raw wp_schedule_single_event() result (false or WP_Error when $outcome is 'failed').
+     * @return void
+     */
+    private static function log_schedule_result( $outcome, $timestamp, $order_id, $group_key, $result = null, $operation = 'schedule' ) {
+        if ( ! function_exists( 'securehold_log' ) ) {
+            return;
+        }
+
+        $context = array(
+            'order_id'  => $order_id,
+            'group_key' => $group_key,
+            'run_at'    => $timestamp,
+            'outcome'   => $outcome,
+        );
+
+        // Only the non-default operation is named, so the existing
+        // schedule_hold_event() log context stays exactly as it was.
+        if ( 'schedule' !== $operation ) {
+            $context['operation'] = $operation;
+        }
+
+        if ( 'already_pending' === $outcome ) {
+            securehold_log( 'Scheduler: hold event already pending, not scheduled again', $context, 'debug' );
+            return;
+        }
+
+        if ( 'scheduled' === $outcome ) {
+            securehold_log( 'Scheduler: hold event scheduled', $context, 'debug' );
+            return;
+        }
+
+        // WordPress refuses an event when an identical one (same hook and args)
+        // is already pending within ten minutes of the requested time. That is
+        // not a persistence failure: an event exists. Say so, but still warn,
+        // because the requested time was not honoured.
+        if ( $result instanceof WP_Error && 'duplicate_event' === $result->get_error_code() ) {
+            $context['outcome']       = 'duplicate_rejected';
+            $context['result']        = 'WP_Error';
+            $context['error_code']    = $result->get_error_code();
+            $context['error_message'] = $result->get_error_message();
+            securehold_log( 'Scheduler: hold event not scheduled — WordPress reported an identical event already pending', $context, 'warning' );
+            return;
+        }
+
+        // wp_schedule_single_event() returned false or a WP_Error: the event
+        // was NOT scheduled, whatever schedule_hold_event() returns to its caller.
+        $context['result'] = ( false === $result ) ? 'false' : 'WP_Error';
+        if ( $result instanceof WP_Error ) {
+            $context['error_code']    = $result->get_error_code();
+            $context['error_message'] = $result->get_error_message();
+        }
+        securehold_log( 'Scheduler: hold event NOT scheduled — wp_schedule_single_event() reported a failure', $context, 'warning' );
     }
 
     /**
@@ -432,12 +759,49 @@ class Securehold_Scheduler {
      * @param int         $order_id
      * @param int         $new_timestamp
      * @param string|null $group_key
-     * @return bool  True (a new event is always scheduled; the prior one, if any, is removed first).
+     * @return bool  True when the new event was persisted. False when WordPress refused it: the
+     *               previous event is then restored if it was still in the future (@since 3.5.4).
      */
     public static function reschedule_hold( $order_id, $new_timestamp, $group_key = null ) {
-        self::cancel_scheduled_hold( $order_id, $group_key );
+        $args         = self::scheduled_hold_args( $order_id, $group_key );
+        $previous_ts  = wp_next_scheduled( 'securehold_trigger_scheduled_hold', $args );
+        $had_event    = self::cancel_scheduled_hold( $order_id, $group_key );
 
-        wp_schedule_single_event( $new_timestamp, 'securehold_trigger_scheduled_hold', self::scheduled_hold_args( $order_id, $group_key ) );
+        // $wp_error = true changes how a failure is reported, never what
+        // WordPress schedules.
+        $result = wp_schedule_single_event( $new_timestamp, 'securehold_trigger_scheduled_hold', $args, true );
+
+        if ( ( false === $result ) || ( $result instanceof WP_Error ) ) {
+            self::log_schedule_result( 'failed', $new_timestamp, $order_id, $group_key, $result, 'reschedule' );
+
+            // Put the previous event back so a refused reschedule does not
+            // leave the hold with NO event. This restores the state that
+            // existed a moment ago; it is not a retry of the new time. Only
+            // a still-future event is restored: a due one would execute a
+            // hold creation that nobody asked for at this moment.
+            $restored = false;
+            if ( $had_event && $previous_ts && (int) $previous_ts > time() ) {
+                $restore = wp_schedule_single_event( (int) $previous_ts, 'securehold_trigger_scheduled_hold', $args, true );
+                $restored = ! ( false === $restore || $restore instanceof WP_Error );
+            }
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( $restored
+                    ? 'Scheduler: reschedule refused — previous event restored'
+                    : 'Scheduler: reschedule left the hold without a pending event', array(
+                    'order_id'               => $order_id,
+                    'group_key'              => $group_key,
+                    'previous_event_removed' => (bool) $had_event,
+                    'previous_event_restored' => $restored,
+                ), 'warning' );
+            }
+            // A duplicate_event refusal means an identical event is pending: the hold has one.
+            $is_duplicate = ( $result instanceof WP_Error ) && 'duplicate_event' === $result->get_error_code();
+            if ( ! $restored && ! $is_duplicate ) {
+                self::note_schedule_outcome( $order_id, $group_key, 'failed', 'reschedule' );
+            }
+
+            return false;
+        }
 
         if ( function_exists( 'securehold_log' ) ) {
             securehold_log( 'Scheduler: rescheduled hold', array(
@@ -448,6 +812,210 @@ class Securehold_Scheduler {
         }
 
         return true;
+    }
+
+    /**
+     * True only while the admin's explicit "Create hold" button runs. Exempts
+     * that deliberate human action from the automatic-creation veto.
+     *
+     * @since 3.5.4
+     * @var bool
+     */
+    public static $manual_admin_creation = false;
+
+    /**
+     * An order is being permanently deleted (hook woocommerce_before_delete_order,
+     * same signature in HPOS and legacy storage; it runs while the order still
+     * exists). Its pending holds can never be created, so cancel them and remove
+     * their cron events instead of leaving "Scheduled" rows that point nowhere.
+     *
+     * Only placeholders are touched: scheduled / pending / pending_manual /
+     * failed rows that carry no real Stripe id (pi_ / seti_). Authorized,
+     * Captured, Released and Cancelled rows are never changed, and nothing is
+     * released automatically. No order note is written (the order is going
+     * away). Trashing is not deleting: this is not hooked to the trash, so an
+     * order restored from the trash keeps its pending deposit. Idempotent.
+     *
+     * @since 3.5.4
+     *
+     * @param int $order_id WooCommerce order ID.
+     * @return void
+     */
+    public static function cancel_pending_holds_for_deleted_order( $order_id ) {
+        $order_id = (int) $order_id;
+        if ( $order_id <= 0 || ! class_exists( 'SecureHold_DB' ) ) {
+            return;
+        }
+
+        $cancelled = 0;
+
+        // The default group's event may exist before any row does.
+        self::cancel_scheduled_hold( $order_id, null );
+
+        foreach ( (array) SecureHold_DB::get_holds_for_order( $order_id ) as $hold ) {
+            $group_key = isset( $hold->group_key ) && '' !== (string) $hold->group_key ? $hold->group_key : null;
+            self::cancel_scheduled_hold( $order_id, $group_key );
+
+            $intent     = (string) ( ! empty( $hold->intent_id ) ? $hold->intent_id : ( isset( $hold->stripe_payment_intent_id ) ? $hold->stripe_payment_intent_id : '' ) );
+            $has_intent = 0 === strpos( $intent, 'pi_' ) || 0 === strpos( $intent, 'seti_' );
+            if ( $has_intent || ! in_array( $hold->status, array( 'scheduled', 'pending', 'pending_manual', 'failed' ), true ) ) {
+                continue;
+            }
+
+            SecureHold_DB::update_hold( $hold->id, array(
+                'status' => 'cancelled',
+                'notes'  => __( 'Cancelled: the WooCommerce order was permanently deleted before this hold was created.', 'securehold-security-deposit-holds' ),
+            ) );
+            $cancelled++;
+        }
+
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Scheduler: order deleted in WooCommerce — pending holds cancelled', array(
+                'order_id'  => $order_id,
+                'cancelled' => $cancelled,
+            ), 'info' );
+        }
+    }
+
+    /**
+     * Whether an integration forbids AUTOMATIC hold creation for this order
+     * (filter securehold_block_automatic_hold). Always false during the admin's
+     * explicit "Create hold" action.
+     *
+     * @since 3.5.4
+     *
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return bool
+     */
+    private static function is_automatic_creation_blocked( $order_id, $group_key = null ) {
+        $blocking_status = self::order_status_blocks_creation( $order_id );
+
+        // A trashed order is never charged, whoever asks: the admin's explicit
+        // "Create hold" click is exempt from the cancelled / refunded / failed
+        // veto (a human decides there), but not from this one. The order has to be
+        // restored first. A deleted order cannot get a hold at all: the creation
+        // path refuses it before any Stripe call.
+        if ( 'trash' === $blocking_status ) {
+            return true;
+        }
+
+        if ( self::$manual_admin_creation ) {
+            return false;
+        }
+
+        if ( '' !== $blocking_status ) {
+            return true;
+        }
+
+        return (bool) apply_filters( 'securehold_block_automatic_hold', false, (int) $order_id, $group_key );
+    }
+
+    /**
+     * WooCommerce statuses under which no AUTOMATIC hold may be created. Read
+     * live from the order, never persisted: 'failed' and 'trash' in particular
+     * are recoverable (the customer can retry payment, the merchant can restore
+     * the order), so the block lifts by itself if the order later reaches a
+     * payable/paid status. Nothing is changed on the hold rows meanwhile.
+     *
+     * @since 3.5.4
+     * @var string[]
+     */
+    const CREATION_BLOCKING_STATUSES = array( 'cancelled', 'refunded', 'failed', 'trash' );
+
+    /**
+     * @since 3.5.4
+     *
+     * @param int $order_id
+     * @return bool
+     */
+    private static function order_status_blocks_creation( $order_id ) {
+        if ( ! function_exists( 'wc_get_order' ) ) {
+            return '';
+        }
+
+        $order = wc_get_order( (int) $order_id );
+
+        // The blocking status itself ('' when nothing blocks), so the caller can
+        // tell a trashed order from a cancelled one. Truthy exactly when blocked.
+        return ( $order && in_array( $order->get_status(), self::CREATION_BLOCKING_STATUSES, true ) ) ? $order->get_status() : '';
+    }
+
+    /**
+     * WooCommerce moved an order to cancelled or refunded (hooks
+     * woocommerce_order_status_cancelled / _refunded): cancel every hold that
+     * does not exist yet and remove its cron event. This is the path for
+     * changes made in WooCommerce itself, which integrations such as WP Travel
+     * Engine never announce.
+     *
+     * Only placeholders are touched (scheduled / pending / failed rows that
+     * carry no PaymentIntent), the same set and the same 'cancelled' status the
+     * admin's "Cancel Schedule" action uses. An Authorized
+     * hold is never released here, Captured / Released / Cancelled rows and
+     * pending_manual placeholders stay as they are. Idempotent: a second event
+     * finds nothing left to cancel and writes no second note.
+     *
+     * Not hooked to 'failed': that status can recover. The live status veto
+     * above already blocks creation while it lasts.
+     *
+     * @since 3.5.4
+     *
+     * @param int $order_id WooCommerce order ID.
+     * @return void
+     */
+    public static function cancel_pending_holds_for_closed_order( $order_id ) {
+        $order_id = (int) $order_id;
+        $order    = $order_id > 0 && function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : false;
+
+        // The hook can be stale (status changed again in the same request).
+        if ( ! $order || ! in_array( $order->get_status(), array( 'cancelled', 'refunded' ), true ) ) {
+            return;
+        }
+
+        $status    = $order->get_status();
+        $cancelled = 0;
+        $holds     = class_exists( 'SecureHold_DB' ) ? SecureHold_DB::get_holds_for_order( $order_id ) : array();
+
+        // The default group's event may exist before any row does.
+        self::cancel_scheduled_hold( $order_id, null );
+
+        foreach ( $holds as $hold ) {
+            $group_key = isset( $hold->group_key ) && '' !== (string) $hold->group_key ? $hold->group_key : null;
+            self::cancel_scheduled_hold( $order_id, $group_key );
+
+            // Placeholder rows carry a synthetic intent_id ('scheduled_…', 'pending_…',
+            // 'failed_…'); only a real Stripe object id means money is in play.
+            $intent     = (string) ( ! empty( $hold->intent_id ) ? $hold->intent_id : ( isset( $hold->stripe_payment_intent_id ) ? $hold->stripe_payment_intent_id : '' ) );
+            $has_intent = 0 === strpos( $intent, 'pi_' ) || 0 === strpos( $intent, 'seti_' );
+            if ( $has_intent || ! in_array( $hold->status, array( 'scheduled', 'pending', 'failed' ), true ) ) {
+                continue;
+            }
+
+            SecureHold_DB::update_hold( $hold->id, array(
+                'status' => 'cancelled',
+                'notes'  => 'refunded' === $status
+                    ? __( 'Cancelled: the WooCommerce order was refunded before this hold was created.', 'securehold-security-deposit-holds' )
+                    : __( 'Cancelled: the WooCommerce order was cancelled before this hold was created.', 'securehold-security-deposit-holds' ),
+            ) );
+            $cancelled++;
+        }
+
+        if ( $cancelled > 0 ) {
+            $order->update_meta_data( '_securehold_deposit_status', 'cancelled' );
+            $order->delete_meta_data( '_securehold_deposit_next_run' );
+            $order->add_order_note( 'refunded' === $status
+                ? __( 'SecureHold WP: the order was refunded — the pending security deposit was cancelled.', 'securehold-security-deposit-holds' )
+                : __( 'SecureHold WP: the order was cancelled — the pending security deposit was cancelled.', 'securehold-security-deposit-holds' ) );
+            $order->save();
+        }
+
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Scheduler: order closed in WooCommerce — pending holds cancelled', array(
+                'order_id'  => $order_id,
+                'status'    => $status,
+                'cancelled' => $cancelled,
+            ), 'info' );
+        }
     }
 
     /**
@@ -514,6 +1082,27 @@ class Securehold_Scheduler {
             return true;
         }
 
+        // ── Automatic-creation veto ──
+        // An integration that knows the booking behind this order no longer
+        // exists (e.g. cancelled in a booking plugin) can forbid AUTOMATIC hold
+        // creation here, even when no hold row exists yet to mark as cancelled.
+        // One entry point, so it covers every automatic route at once: the
+        // WooCommerce status hooks (Immediate / By Status), the missing-data
+        // retries (fast and WP-Cron), and the Scheduled / Delayed cron events.
+        // The admin's explicit "Create hold" button sets $manual_admin_creation
+        // and is a deliberate human decision, so it is not vetoed. Default
+        // false: no callback registered means zero behaviour change.
+        if ( self::is_automatic_creation_blocked( $order_id, $group_key ) ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Scheduler: Skipped (automatic hold creation blocked by an integration)', array(
+                    'order_id'  => $order_id,
+                    'group_key' => $group_key,
+                    'force'     => $force_execution,
+                ), 'info' );
+            }
+            return true;
+        }
+
         // ── Level 1: per-request guard ──
         // Keyed by (order_id, group_key) rather than order_id alone, so a
         // legitimate second call for a DIFFERENT group of the same order is
@@ -544,6 +1133,21 @@ class Securehold_Scheduler {
                     'group_key' => $group_key,
                     'force'     => $force_execution,
                 ), 'warning' );
+            }
+            return true;
+        }
+
+        // The first veto ran before the lock. An order can be trashed or cancelled
+        // in the meantime (cron against an admin action), so ask again now that no
+        // other creation can run, and before Stripe. The latch is not set yet, so
+        // only the lock needs releasing.
+        if ( self::is_automatic_creation_blocked( $order_id, $group_key ) ) {
+            self::release_hold_lock( $order_id, $lock_token, $group_key );
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Scheduler: Skipped (automatic hold creation blocked, rechecked under the lock)', array(
+                    'order_id'  => $order_id,
+                    'group_key' => $group_key,
+                ), 'info' );
             }
             return true;
         }
@@ -1076,6 +1680,16 @@ class Securehold_Scheduler {
 
         $order = wc_get_order($order_id);
         if (!$order) return false;
+
+        // Last gate before anything is resolved or sent to Stripe: this is the
+        // order object the hold would be built from, read under the lock. A
+        // trashed order is refused for every caller, the manual override included.
+        if ( 'trash' === $order->get_status() ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Scheduler: Skipped (the order is in the trash)', array( 'order_id' => $order_id, 'group_key' => $group_key ), 'info' );
+            }
+            return true;
+        }
 
         // ── Entry point log ──
         if (function_exists('securehold_log')) {
@@ -1710,7 +2324,7 @@ class Securehold_Scheduler {
             // different hold's placeholder and corrupt it.
             $existing_deposit = SecureHold_DB::get_hold_for_group($order_id, $group_key);
             if ($existing_deposit && in_array($existing_deposit->status, array('scheduled', 'pending', 'pending_manual', 'failed'))) {
-                SecureHold_DB::update_hold($existing_deposit->id, array(
+                $placeholder_update = array(
                     'customer_id'       => $customer_id,
                     'intent_id'         => $intent->id,
                     'payment_method_id' => $actual_pm,
@@ -1720,7 +2334,17 @@ class Securehold_Scheduler {
                     'status'            => 'authorized',
                     'authorized_at'     => $authorized_at,
                     'notes'             => '',
-                ));
+                );
+                // Same deadline the insert branch writes. Without it a Scheduled hold
+                // carried no expiry until the Stripe webhook arrived, and the auto-release
+                // cron (expires_at IS NOT NULL) ignored it meanwhile. The webhook transition
+                // only writes it when empty, so there is no double write. Guarded: this runs
+                // AFTER Stripe created the PaymentIntent, so it must never be able to fatal
+                // before the row records that PaymentIntent.
+                if ( method_exists( 'SecureHold_DB', 'authorization_expiry' ) ) {
+                    $placeholder_update['expires_at'] = SecureHold_DB::authorization_expiry();
+                }
+                SecureHold_DB::update_hold($existing_deposit->id, $placeholder_update);
                 $authorized_hold_id = $existing_deposit->id;
             } else {
                 SecureHold_DB::insert_deposit($hold_data);

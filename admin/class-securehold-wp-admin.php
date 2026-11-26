@@ -183,14 +183,14 @@ class Securehold_Admin
             // No action buttons — just informational. View Details + View Order are already added above.
         }
         // ── PENDING_MANUAL → Create Hold ───────────────────────
-        if ($deposit->status === 'pending_manual') {
+        if ($deposit->status === 'pending_manual' && self::order_unavailable_reason($deposit->order_id) === '') {
             $actions[] = array('key' => 'create_hold', 'label' => __('Create Hold', 'securehold-security-deposit-holds'), 'icon' => 'shield', 'icon_color' => '#10b981', 'role' => 'primary', 'type' => 'button', 'url' => '', 'target' => '', 'classes' => 'sh-btn-create-hold', 'data' => array('order-id' => $deposit->order_id, 'deposit-id' => $deposit->id));
         }
         // ── AUTHORIZED (never captured) → Capture ───────────
         // Stripe rule: after ANY capture (full or partial), the remaining
         // authorization is automatically released. No second capture is possible.
         $has_been_captured = $deposit->status === 'captured' || $captured > 0 || !empty($deposit->captured_at);
-        if ($deposit->status === 'authorized' && !$has_been_captured && !empty($intent_id)) {
+        if ($deposit->status === 'authorized' && !$has_been_captured && !empty($intent_id) && self::order_unavailable_reason($deposit->order_id) === '') {
             $actions[] = array('key' => 'capture', 'label' => __('Capture', 'securehold-security-deposit-holds'), 'icon' => 'money', 'icon_color' => '#d97706', 'role' => 'primary', 'type' => 'button', 'url' => '', 'target' => '', 'classes' => 'sh-btn-capture', 'data' => array('id' => $deposit->id, 'amount' => $total, 'captured' => $captured, 'currency' => $deposit->currency));
         }
         // ── AUTHORIZED → Release Hold ──────────────────────────
@@ -199,7 +199,10 @@ class Securehold_Admin
         }
         // ── FAILED → Retry + Diagnose ────────────────────────────
         if ($deposit->status === 'failed') {
-            $actions[] = array('key' => 'retry_hold', 'label' => __('Retry Create Hold', 'securehold-security-deposit-holds'), 'icon' => 'update', 'icon_color' => '#10b981', 'role' => 'primary', 'type' => 'button', 'url' => '', 'target' => '', 'classes' => 'sh-btn-create-hold', 'data' => array('order-id' => $deposit->order_id, 'deposit-id' => $deposit->id));
+            // Retrying creates a hold: not offered for a deleted or trashed order.
+            if (self::order_unavailable_reason($deposit->order_id) === '') {
+                $actions[] = array('key' => 'retry_hold', 'label' => __('Retry Create Hold', 'securehold-security-deposit-holds'), 'icon' => 'update', 'icon_color' => '#10b981', 'role' => 'primary', 'type' => 'button', 'url' => '', 'target' => '', 'classes' => 'sh-btn-create-hold', 'data' => array('order-id' => $deposit->order_id, 'deposit-id' => $deposit->id));
+            }
             $actions[] = array('key' => 'diagnose', 'label' => __('Diagnose', 'securehold-security-deposit-holds'), 'icon' => 'search', 'icon_color' => '#dc2626', 'role' => 'primary', 'type' => 'button', 'url' => '', 'target' => '', 'classes' => 'sh-btn-diagnose', 'data' => array('deposit-id' => $deposit->id, 'order-id' => $deposit->order_id));
         }
         // ── Valid pi_* intent → View in Stripe ─────────────────
@@ -502,6 +505,13 @@ class Securehold_Admin
         if (!$order) {
             wp_send_json_error(['message' => __('Order not found', 'securehold-security-deposit-holds')]);
         }
+        // The manual click is exempt from the cancelled / refunded / failed veto, never
+        // for a trashed order. The scheduler refuses it as well; refusing here gives an
+        // accurate answer instead of a silent no-op.
+        if ('trash' === $order->get_status()) {
+            \securehold_log('Manual Create Hold blocked: order is in the trash', ['order_id' => $order_id, 'deposit_id' => $deposit_id], 'warning');
+            wp_send_json_error(['message' => __('No hold was created: this order is in the trash. Restore the order first.', 'securehold-security-deposit-holds')]);
+        }
         global $wpdb;
         $table_name = $wpdb->prefix . 'securehold_holds';
         // DO NOT delete the pending_manual entry yet — wait for Stripe result first
@@ -512,10 +522,21 @@ class Securehold_Admin
         // clicked, and clicking group A's card could authorize group B's
         // placeholder instead. group_key stays null for a legacy single-hold
         // order exactly like before.
+        //
+        // The pair is verified before anything is read for its content or written:
+        // a deposit_id that does not exist, or that belongs to another order, is
+        // rejected outright (no Stripe call, no row touched). Only a verified row
+        // may select the group or be updated further down.
         $group_key = null;
-        if ($deposit_id && \class_exists('SecureHold_DB')) {
-            $target_row = \SecureHold_DB::get_hold($deposit_id);
-            if ($target_row && !empty($target_row->group_key)) {
+        $target_row = null;
+        if ($deposit_id) {
+            $target_row = \class_exists('SecureHold_DB') ? \SecureHold_DB::get_hold($deposit_id) : null;
+            if (!$target_row || (int) $target_row->order_id !== $order_id) {
+                \securehold_log('Manual Create Hold rejected: deposit does not belong to the order', ['order_id' => $order_id, 'deposit_id' => $deposit_id, 'deposit_order_id' => $target_row ? (int) $target_row->order_id : null], 'warning');
+                wp_send_json_error(['message' => __('Deposit not found for this order. Reload the page and try again.', 'securehold-security-deposit-holds')]);
+                return;
+            }
+            if (!empty($target_row->group_key)) {
                 $group_key = $target_row->group_key;
             }
         }
@@ -523,20 +544,40 @@ class Securehold_Admin
         if (!\class_exists('Securehold_Scheduler')) {
             wp_send_json_error(['message' => __('Scheduler class not found', 'securehold-security-deposit-holds')]);
         }
+        // create_hold_for_order() answers true when it creates a hold and also when it
+        // declines to (trashed meanwhile, already handled, lock held): remember which
+        // holds were Authorized going in, so success is only reported for a real one.
+        $authorized_before = self::authorized_hold_ids($order_id);
         $scheduler = new \Securehold_Scheduler();
-        $result = $scheduler->create_hold_for_order($order_id, \true, $group_key);
-        // Force execution, this hold's own group
+        // A deliberate admin click: exempt from the automatic-creation veto.
+        $sh_has_manual_flag = \property_exists('Securehold_Scheduler', 'manual_admin_creation');
+        if ($sh_has_manual_flag) {
+            \Securehold_Scheduler::$manual_admin_creation = \true;
+        }
+        try {
+            $result = $scheduler->create_hold_for_order($order_id, \true, $group_key);
+            // Force execution, this hold's own group
+        } finally {
+            if ($sh_has_manual_flag) {
+                \Securehold_Scheduler::$manual_admin_creation = \false;
+            }
+        }
         // ── Handle result ──
         // WP_Error is truthy in PHP, so we must check is_wp_error() explicitly
         if (is_wp_error($result)) {
             $error_message = $result->get_error_message();
-            // Update the existing row to 'failed' status (preserve it!)
+            // Update the existing row to 'failed' status (preserve it!). Only the
+            // submitted order's own placeholder, re-read under the lock: an Authorized,
+            // Captured or Released row, or one holding a real Stripe id, is never
+            // rewritten as failed.
             if ($deposit_id) {
-                \SecureHold_DB::update_hold($deposit_id, array('status' => 'failed', 'notes' => \sprintf(
-                    /* translators: %s is the error message */
-                    __('Create Hold failed: %s', 'securehold-security-deposit-holds'),
-                    $error_message
-                )));
+                self::with_owned_placeholder($deposit_id, $order_id, function () use ($deposit_id, $error_message) {
+                    \SecureHold_DB::update_hold($deposit_id, array('status' => 'failed', 'notes' => \sprintf(
+                        /* translators: %s is the error message */
+                        __('Create Hold failed: %s', 'securehold-security-deposit-holds'),
+                        $error_message
+                    )));
+                });
             } else {
                 // No existing row — insert a failed entry so it remains visible
                 \SecureHold_DB::insert_deposit(array('order_id' => $order_id, 'customer_id' => $order->get_meta('_stripe_customer_id', \true) ?: 'N/A', 'intent_id' => 'failed_manual_' . $order_id . '_' . \time(), 'payment_method_id' => $order->get_meta('_stripe_payment_method', \true) ?: 'N/A', 'amount' => 0, 'captured_amount' => 0, 'currency' => $order->get_currency(), 'status' => 'failed', 'notes' => \sprintf('Create Hold failed: %s', $error_message), 'created_at' => current_time('mysql')));
@@ -560,10 +601,20 @@ class Securehold_Admin
         if ($result === \false) {
             // Scheduler returned false (non-Stripe failure, e.g. missing data)
             if ($deposit_id) {
-                \SecureHold_DB::update_hold($deposit_id, array('status' => 'failed', 'notes' => __('Create Hold failed: scheduler returned false. Check system logs.', 'securehold-security-deposit-holds')));
+                self::with_owned_placeholder($deposit_id, $order_id, function () use ($deposit_id) {
+                    \SecureHold_DB::update_hold($deposit_id, array('status' => 'failed', 'notes' => __('Create Hold failed: scheduler returned false. Check system logs.', 'securehold-security-deposit-holds')));
+                });
             }
             $order->add_order_note(__('[SecureHold] Hold creation failed: scheduler returned false. Check system logs.', 'securehold-security-deposit-holds'));
             wp_send_json_error(array('message' => __('Failed to create hold. Check order notes and system logs for details.', 'securehold-security-deposit-holds')));
+            return;
+        }
+        // True, but nothing became Authorized: the scheduler declined (the order was
+        // trashed after the check above, or a deposit already exists). No Stripe call
+        // was made; leave every row alone and say so.
+        if (!\array_diff(self::authorized_hold_ids($order_id), $authorized_before)) {
+            \securehold_log('Manual Create Hold: no hold created', ['order_id' => $order_id, 'deposit_id' => $deposit_id, 'order_status' => $order->get_status()], 'info');
+            wp_send_json_error(['message' => __('No new hold was created. The order may have been moved to the trash, or a deposit already exists. Check the order notes and system logs.', 'securehold-security-deposit-holds')]);
             return;
         }
         // ── Success: Stripe hold was created ──
@@ -574,8 +625,11 @@ class Securehold_Admin
         if ($deposit_id && \class_exists('SecureHold_DB')) {
             $new_deposit = \SecureHold_DB::get_hold_for_group($order_id, $group_key);
             if ($new_deposit && $new_deposit->status === 'authorized' && (int) $new_deposit->id !== $deposit_id) {
-                // New authorized row exists and is different from the old pending row — safe to delete old one
-                $wpdb->delete($table_name, ['id' => $deposit_id], ['%d']);
+                // New authorized row exists and is different from the old pending row — safe to
+                // delete the old one, but only if it is still this order's own placeholder.
+                self::with_owned_placeholder($deposit_id, $order_id, function () use ($wpdb, $table_name, $deposit_id) {
+                    $wpdb->delete($table_name, ['id' => $deposit_id], ['%d']);
+                });
             }
         }
         // Look up the final deposit for the response — this group's row only.
@@ -1050,6 +1104,94 @@ class Securehold_Admin
         self::render_capture_modal();
     }
     /**
+     * Why a deposit's order must not be charged: it was permanently deleted
+     * ('missing') or is in the trash ('trash'). Empty string when charging may go
+     * on. Gates capture and manual hold creation. Releasing a hold stays possible
+     * for such orders (it frees the customer's funds), and cancelled or refunded
+     * orders are not blocked, a human still decides there.
+     *
+     * @since 3.5.4
+     *
+     * @param int $order_id
+     * @return string '', 'missing' or 'trash'
+     */
+    private static function order_unavailable_reason($order_id)
+    {
+        // No function_exists('wc_get_order') guard: PHP-Scoper would rewrite the
+        // string into the vendor prefix and the guard would then always fail.
+        $order = wc_get_order((int) $order_id);
+        if (!$order) {
+            return 'missing';
+        }
+        return 'trash' === $order->get_status() ? 'trash' : '';
+    }
+    /**
+     * Runs $mutate on a deposit row only if, read again under that deposit's own
+     * terminal lock, it still belongs to $order_id and is a replaceable
+     * placeholder: scheduled / pending / pending_manual / failed AND carrying no
+     * real Stripe id (pi_ / seti_). Anything else, an Authorized, Captured or
+     * Released row, a row of another order, a vanished row, or a lock held by
+     * another request, is left untouched and false is returned.
+     *
+     * @since 3.5.4
+     *
+     * @param int      $deposit_id
+     * @param int      $order_id
+     * @param callable $mutate
+     * @return bool True when the mutation ran.
+     */
+    private static function with_owned_placeholder($deposit_id, $order_id, $mutate)
+    {
+        if (!\class_exists('SecureHold_DB')) {
+            return \false;
+        }
+        $token = null;
+        if (\class_exists('Securehold_Scheduler') && \method_exists('Securehold_Scheduler', 'acquire_terminal_lock')) {
+            $token = \Securehold_Scheduler::acquire_terminal_lock($order_id, $deposit_id);
+            if ($token === \false) {
+                return \false;
+                // another capture/release/replace is on this deposit: do not race it
+            }
+        }
+        try {
+            $row = \SecureHold_DB::get_hold($deposit_id);
+            if (!$row || (int) $row->order_id !== (int) $order_id) {
+                return \false;
+            }
+            $intent = (string) (isset($row->intent_id) ? $row->intent_id : '');
+            if (0 === \strpos($intent, 'pi_') || 0 === \strpos($intent, 'seti_')) {
+                return \false;
+            }
+            if (!\in_array($row->status, array('scheduled', 'pending', 'pending_manual', 'failed'), \true)) {
+                return \false;
+            }
+            $mutate();
+            return \true;
+        } finally {
+            if ($token) {
+                \Securehold_Scheduler::release_terminal_lock($order_id, $token, $deposit_id);
+            }
+        }
+    }
+    /**
+     * Ids of the order's holds that are Authorized right now.
+     *
+     * @param int $order_id
+     * @return int[]
+     */
+    private static function authorized_hold_ids($order_id)
+    {
+        $ids = array();
+        if (\class_exists('SecureHold_DB') && \method_exists('SecureHold_DB', 'get_holds_for_order')) {
+            foreach ((array) \SecureHold_DB::get_holds_for_order((int) $order_id) as $row) {
+                if (isset($row->status) && 'authorized' === $row->status) {
+                    $ids[] = (int) $row->id;
+                }
+            }
+        }
+        return $ids;
+    }
+    /**
      * Handle metabox actions (Create Hold Now button)
      */
     public function handle_order_metabox_actions($order_id)
@@ -1101,6 +1243,11 @@ class Securehold_Admin
             }
             // Force execution of hold creation
             if (\class_exists('Securehold_Scheduler')) {
+                // create_hold_for_order() answers true both when it created a hold and
+                // when it declined to (automatic-creation veto, already handled, lock
+                // held). Only a hold that is Authorized now and was not before proves
+                // a creation, so remember which ones were Authorized going in.
+                $authorized_before = self::authorized_hold_ids($order_id);
                 $scheduler = new \Securehold_Scheduler();
                 $result = $scheduler->create_hold_for_order($order_id, \true);
                 // Force = true bypasses strategy checks
@@ -1138,6 +1285,28 @@ class Securehold_Admin
                         \SecureHold_DB::update_hold($existing_id, array('status' => 'failed', 'notes' => __('Create Hold failed (metabox): scheduler returned false. Check system logs.', 'securehold-security-deposit-holds')));
                     }
                     set_transient('securehold_admin_notice_' . get_current_user_id(), ['type' => 'error', 'message' => __('Failed to create security deposit. Check order notes and system logs.', 'securehold-security-deposit-holds')], 45);
+                } elseif (!\array_diff(self::authorized_hold_ids($order_id), $authorized_before)) {
+                    // true, but nothing became Authorized: the scheduler declined (cancelled,
+                    // refunded or failed order, an integration veto, or a deposit already
+                    // exists). No Stripe call was made, so leave every row and the order
+                    // untouched and say so instead of reporting success.
+                    $blocked_status = \in_array($order->get_status(), \Securehold_Scheduler::CREATION_BLOCKING_STATUSES, \true) ? $order->get_status() : '';
+                    if ($blocked_status === 'trash') {
+                        $blocked_status = 'in the trash';
+                    }
+                    if ($blocked_status !== '') {
+                        $notice_message = \sprintf(
+                            /* translators: %s is the WooCommerce order status (cancelled, refunded or failed) */
+                            __('No security deposit was created and nothing was authorized: this order is %s. SecureHold does not create a deposit for cancelled, refunded, failed or trashed orders.', 'securehold-security-deposit-holds'),
+                            $blocked_status
+                        );
+                    } else {
+                        $notice_message = __('No new security deposit was created. A deposit may already exist for this order, or an integration blocked the creation. Check the order notes and system logs.', 'securehold-security-deposit-holds');
+                    }
+                    if (\function_exists('securehold_log')) {
+                        \securehold_log('Metabox Create Hold: no hold created', array('order_id' => $order_id, 'order_status' => $order->get_status()));
+                    }
+                    set_transient('securehold_admin_notice_' . get_current_user_id(), ['type' => 'warning', 'message' => $notice_message], 45);
                 } else {
                     // Success — NOW safe to delete old pending_manual row
                     if ($existing_id) {
@@ -1194,6 +1363,14 @@ class Securehold_Admin
             \securehold_log('Manual Capture Failed: Missing Intent ID', ['deposit_id' => $deposit_id], 'error');
             wp_send_json_error(['message' => __('Error: No Stripe PaymentIntent ID found for this deposit.', 'securehold-security-deposit-holds')]);
         }
+        // A deleted or trashed order must not be charged. Checked before the lock
+        // (cheap refusal) and again under it, before Stripe is called.
+        $capture_block_message = __('The order for this deposit was deleted or is in the trash. Restore the order before capturing, or release the deposit.', 'securehold-security-deposit-holds');
+        $capture_block_reason = self::order_unavailable_reason($deposit->order_id);
+        if ($capture_block_reason !== '') {
+            \securehold_log('Manual Capture blocked: order missing or trashed', ['deposit_id' => $deposit_id, 'order_id' => $deposit->order_id, 'reason' => $capture_block_reason], 'warning');
+            wp_send_json_error(['message' => $capture_block_message]);
+        }
         if (\class_exists('Securehold_Scheduler')) {
             // Scoped to this hold's own id, not the order: capturing Hold A
             // must never contend with releasing Hold B on the same commande.
@@ -1240,6 +1417,13 @@ class Securehold_Admin
         $amount_cents = (int) \round($amount_capture_float * 100);
         if ($amount_cents <= 0) {
             wp_send_json_error(['message' => __('Amount too small.', 'securehold-security-deposit-holds')]);
+        }
+        // Last gate before money moves: the order may have been trashed or
+        // deleted while this request waited for the lock.
+        $capture_block_reason = self::order_unavailable_reason($deposit->order_id);
+        if ($capture_block_reason !== '') {
+            \securehold_log('Manual Capture blocked: order missing or trashed (rechecked under the lock)', ['deposit_id' => $deposit_id, 'order_id' => $deposit->order_id, 'reason' => $capture_block_reason], 'warning');
+            wp_send_json_error(['message' => $capture_block_message]);
         }
         $result = SecureHold_Stripe::capture_payment_intent($deposit->intent_id, $amount_cents);
         if (is_wp_error($result)) {

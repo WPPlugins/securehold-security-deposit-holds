@@ -271,6 +271,38 @@ class SecureHold_DB {
     }
 
     /**
+     * Update a hold only while it still has the status the caller read.
+     *
+     * The compare-and-swap behind Securehold_Hold_State::transition(): when a
+     * cron run, a Stripe webhook and an admin click move the same hold at the
+     * same moment, exactly one UPDATE matches the expected status and wins.
+     * The others find the status already changed and report that they lost,
+     * instead of applying a second time and sending a second note and email.
+     *
+     * Only meaningful for a real change of status: an UPDATE that rewrites the
+     * same values affects zero rows, which would read as a lost race.
+     *
+     * @since 3.5.4
+     *
+     * @param int    $hold_id         Row ID from the securehold_holds table.
+     * @param array  $data            Columns to update (key => value pairs).
+     * @param string $expected_status Status the row must still have.
+     * @return bool True when this call changed the row, false when it lost the race or failed.
+     */
+    public static function update_hold_if_status( $hold_id, $data, $expected_status ) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'securehold_holds';
+
+        $updated = $wpdb->update(
+            $table_name,
+            $data,
+            array( 'id' => (int) $hold_id, 'status' => (string) $expected_status )
+        );
+
+        return false !== $updated && (int) $updated > 0;
+    }
+
+    /**
      * Retrieve a hold by its own primary key.
      *
      * The unambiguous read: it can never return a different row than the one

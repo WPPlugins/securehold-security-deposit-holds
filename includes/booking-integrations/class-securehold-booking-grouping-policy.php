@@ -466,7 +466,8 @@ class Securehold_Booking_Grouping_Policy {
             'created_at'        => current_time( 'mysql' ),
         ) );
 
-        Securehold_Scheduler::schedule_hold_event( $group['scheduled_timestamp'], $order_id, $group['group_key'] );
+        $outcome = Securehold_Scheduler::schedule_hold_event_checked( $group['scheduled_timestamp'], $order_id, $group['group_key'] );
+        Securehold_Scheduler::note_schedule_outcome( $order_id, $group['group_key'], $outcome, 'booking-group' );
     }
 
     /**

@@ -34,10 +34,12 @@ if ( ! defined( 'ABSPATH' ) ) {
  *
  *   Layer 2 — WordPress HTTP API interception (priority 9999)
  *     Hooks `http_request_args` to inspect every outgoing HTTP request.
- *     If the request targets api.stripe.com/v1/payment_intents (POST) AND
- *     is a payment (not a SecureHold hold), we inject setup_future_usage
- *     directly into the raw request body. Works regardless of how the
- *     gateway builds the request. Catches UPE AJAX server-side confirms.
+ *     If the request creates a PaymentIntent (POST api.stripe.com/v1/payment_intents),
+ *     creates a Checkout Session, or confirms a PaymentIntent with a payment_method,
+ *     AND is a payment (not a SecureHold hold), we inject setup_future_usage
+ *     directly into the raw request body. PaymentIntent updates, captures and
+ *     cancellations are never touched. Works regardless of how the gateway
+ *     builds the request. Catches UPE AJAX server-side confirms.
  *
  *   Layer 3 — Post-payment Stripe API update (after payment_complete)
  *     If after payment the PI still has setup_future_usage=null, we call
@@ -287,10 +289,16 @@ class Securehold_Checkout
      *
      * Targets ONLY POST requests to:
      *   - api.stripe.com/v1/payment_intents (create)
-     *   - api.stripe.com/v1/payment_intents/pi_xxx (update)
-     *   - api.stripe.com/v1/payment_intents/pi_xxx/confirm (confirm)
+     *   - api.stripe.com/v1/checkout/sessions (create)
+     *   - api.stripe.com/v1/payment_intents/pi_xxx/confirm (confirm), and only
+     *     when the body carries a payment_method
      *
      * Does NOT intercept:
+     *   - updates of a PaymentIntent (/v1/payment_intents/pi_xxx), such as the
+     *     metadata sync the WooCommerce Stripe Gateway runs from a background
+     *     job: Stripe refuses setup_future_usage on a PaymentIntent created by
+     *     Checkout, so the request must reach Stripe as built
+     *   - capture, cancel and every other sub-resource of a PaymentIntent
      *   - SecureHold's own hold creation (has metadata[plugin]=securehold)
      *   - GET requests
      *   - Non-Stripe URLs
@@ -314,7 +322,7 @@ class Securehold_Checkout
         if ($endpoint === null) {
             return $parsed_args;
         }
-        // Only POST (create/update/confirm)
+        // Only POST (create/confirm)
         $method = !empty($parsed_args['method']) ? \strtoupper($parsed_args['method']) : 'GET';
         if ($method !== 'POST') {
             return $parsed_args;
@@ -331,6 +339,12 @@ class Securehold_Checkout
             \parse_str($body, $body_array);
         } elseif (\is_array($body)) {
             $body_array = $body;
+        }
+        // ── A confirmation only counts when it carries the payment method ──
+        // Settled before the deposit question, so a confirmation without one is
+        // neither rewritten nor logged.
+        if ($endpoint === 'payment_intent_confirm' && empty($body_array['payment_method'])) {
+            return $parsed_args;
         }
         // ── Skip SecureHold's own hold creation requests ──
         // Our hold PIs have metadata[plugin]=securehold
@@ -406,22 +420,31 @@ class Securehold_Checkout
     /**
      * Which PaymentIntent-minting Stripe endpoint a URL targets, if any.
      *
-     * Only the creation endpoints qualify. /v1/checkout/sessions/{id} updates an
-     * existing session, where setup_future_usage is no longer ours to set, so the
-     * match is anchored to the collection path.
+     * Only the creation endpoints and the confirmation of a PaymentIntent qualify.
+     * /v1/checkout/sessions/{id} updates an existing session, and
+     * /v1/payment_intents/{id} updates an existing PaymentIntent, where
+     * setup_future_usage is no longer ours to set, so the matches are anchored.
      *
      * @since 3.4.4
      *
      * @param string $url Outgoing request URL.
-     * @return string|null 'payment_intent', 'checkout_session', or null.
+     * @return string|null 'payment_intent', 'payment_intent_confirm', 'checkout_session', or null.
      */
     private function classify_stripe_endpoint($url)
     {
         if (empty($url) || !\is_string($url)) {
             return null;
         }
-        if (\strpos($url, 'api.stripe.com/v1/payment_intents') !== \false) {
+        // Creation only: nothing may follow the collection path but a query string.
+        if (\preg_match('#api\.stripe\.com/v1/payment_intents(\?|$)#', $url)) {
             return 'payment_intent';
+        }
+        // Confirmation of one PaymentIntent. Update, capture, cancel and the other
+        // sub-resources of a PaymentIntent are deliberately not matched: Stripe
+        // refuses setup_future_usage on a PaymentIntent created by Checkout, so
+        // an update made by a background job must reach Stripe as built.
+        if (\preg_match('#api\.stripe\.com/v1/payment_intents/pi_[A-Za-z0-9_]+/confirm(\?|$)#', $url)) {
+            return 'payment_intent_confirm';
         }
         // Creation only: nothing may follow the path but a query string.
         if (\preg_match('#api\.stripe\.com/v1/checkout/sessions(\?|$)#', $url)) {

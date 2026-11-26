@@ -79,6 +79,15 @@ class Securehold_Core {
         // Note: create_hold_for_order accepte $order_id en 1er argument, ce qui correspond au hook WC
         $this->loader->add_action('woocommerce_order_status_changed', $scheduler, 'create_hold_for_order', 10, 1);
 
+        // Orders closed in WooCommerce (cancelled / refunded): cancel the holds that do not
+        // exist yet and their cron events. Failed is deliberately not hooked (recoverable).
+        $this->loader->add_action('woocommerce_order_status_cancelled', $scheduler, 'cancel_pending_holds_for_closed_order');
+        $this->loader->add_action('woocommerce_order_status_refunded', $scheduler, 'cancel_pending_holds_for_closed_order');
+
+        // Permanent deletion: cancel the holds that can no longer be created. Trashing is
+        // deliberately not hooked: a trashed order is vetoed live and can be restored.
+        $this->loader->add_action('woocommerce_before_delete_order', $scheduler, 'cancel_pending_holds_for_deleted_order');
+
         // 4. Fast-path retry for 'missing_stripe_data': fires the moment WooCommerce
         // Stripe finishes persisting the payment method/charge data, instead of
         // waiting for the 30s WP-Cron fallback below to tick. Purely additive —

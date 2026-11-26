@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.5.1
+Stable tag: 3.5.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -244,6 +244,22 @@ This plugin can optionally send minimal pseudonymous usage data to secureholdwp.
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.5.4 =
+
+* Added: if a WooCommerce order is cancelled or refunded, SecureHold cancels any Scheduled, Delayed or By Status deposit still waiting for it and no longer creates one automatically. A failed order is blocked only while it stays failed. A deposit that is already authorized is not released automatically.
+* Added: the developer filter securehold_block_automatic_hold lets an integration stop automatic deposit creation for an order. The admin Create hold button is not affected.
+* Added: an order in the WooCommerce trash no longer gets a deposit created automatically. Restoring the order brings the pending deposit back into play.
+* Added: a deposit can no longer be captured when its order was deleted or is in the trash. Release stays available. Deleting an order permanently cancels its pending deposits and scheduled events, and never releases an authorized deposit.
+* Added: the Create hold and Retry buttons on the Deposits screen are not offered, and refuse, for an order that was deleted or is in the trash. The manual override for cancelled, refunded and failed orders is unchanged.
+* Added: when WordPress refuses to schedule the WP-Cron event of a Scheduled deposit, SecureHold logs it as a warning and notes it on the order instead of reporting the deposit as scheduled.
+* Fixed: the Create hold button on the WooCommerce order screen no longer says the deposit was created when nothing was created, for example on a cancelled, refunded or failed order.
+* Fixed: the Create hold request now refuses a deposit that does not belong to the order it names. It could previously delete, or mark as failed, the deposit of a different order.
+* Fixed: SecureHold no longer asks Stripe to keep the card reusable on a PaymentIntent update. The WooCommerce Stripe Gateway syncs order details to the PaymentIntent from a background job a few minutes after checkout, and Stripe refused that request when the PaymentIntent was created by Checkout, so the job failed on every such order. Reusable-card setup at checkout is unchanged. Capture and cancel requests are never touched, and a confirmation is only touched when it carries a payment method.
+* Fixed: a Scheduled deposit now gets its auto-release deadline when it is authorized, and the automatic-release notes no longer blame Stripe for the deadline.
+* Fixed: after an automatic release, the order still showed its deposit as authorized. The order status now follows the hold, like after a manual release or a Stripe notification.
+* Fixed: an automatic release can no longer repeat its order note and emails, or rewrite the release time, when it runs twice or at the same moment as a Stripe notification or an admin action. Each hold is released once, and only one of the simultaneous requests acts.
+* Fixed: a hold is marked released only when Stripe confirms that the authorization is canceled. Any other answer leaves the hold as it was and adds an order note.
 
 = 3.5.1 =
 
