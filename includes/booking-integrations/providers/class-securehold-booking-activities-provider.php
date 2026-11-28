@@ -98,14 +98,19 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
                     continue;
                 }
 
-                // A 'group' entry's booking_group_id is diagnostic metadata
-                // only (Phase 12/13) — each individual booking inside it
-                // still becomes its own Securehold_Normalized_Booking, per
-                // the MVP policy: never 1 booking_group = 1 Hold Group.
-                $booking_group_id = ( 'group' === $entry['type'] && ! empty( $entry['id'] ) ) ? $entry['id'] : null;
+                // A booking group is ONE indivisible object (Booking Activities
+                // maintainer's guidance): one normalized booking, one Hold Group,
+                // identity = the group's own id. Its member bookings are never
+                // normalized individually, so nothing can automate them one by one.
+                if ( 'group' === $entry['type'] ) {
+                    if ( ! empty( $entry['id'] ) ) {
+                        $normalized[] = $this->normalize_booking_group( $entry, (int) $order_item_id, (int) $order_id );
+                    }
+                    continue;
+                }
 
                 foreach ( $entry['bookings'] as $booking ) {
-                    $normalized[] = $this->normalize_booking( $booking, (int) $order_item_id, (int) $order_id, $booking_group_id );
+                    $normalized[] = $this->normalize_booking( $booking, (int) $order_item_id, (int) $order_id );
                 }
             }
         }
@@ -118,16 +123,12 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
      *                                     event_id, event_start, event_end, state, quantity.
      * @param int      $order_item_id
      * @param int      $order_id
-     * @param int|null $booking_group_id
      * @return Securehold_Normalized_Booking
      */
-    private function normalize_booking( $booking, $order_item_id, $order_id, $booking_group_id ) {
+    private function normalize_booking( $booking, $order_item_id, $order_id ) {
         $status = ( isset( $booking->state ) && 'cancelled' === $booking->state ) ? 'cancelled' : 'active';
 
-        $metadata = array();
-        if ( $booking_group_id ) {
-            $metadata['booking_group_id'] = $booking_group_id;
-        }
+        $metadata = $this->state_metadata( isset( $booking->state ) ? $booking->state : null );
 
         return new Securehold_Normalized_Booking(
             self::PROVIDER_KEY,
@@ -137,6 +138,85 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
             $this->normalize_datetime( isset( $booking->event_start ) ? $booking->event_start : null ),
             $status,
             $metadata
+        );
+    }
+
+    /**
+     * Raw Booking Activities state plus whether BA itself counts it as ACTIVE
+     * (bookacti_get_active_booking_statuses(), VERIFIED 1.18.9, default
+     * delivered/booked/pending; every other state — cancelled, refunded,
+     * refund_requested — is inactive). Only the manual "Recreate Hold" action
+     * reads provider_state_active; creation/cancellation logic keeps using the
+     * normalized active/cancelled status unchanged.
+     *
+     * @param string|null $state
+     * @return array
+     */
+    private function state_metadata( $state ) {
+        $active_states = function_exists( 'bookacti_get_active_booking_statuses' )
+            ? (array) bookacti_get_active_booking_statuses()
+            : array( 'delivered', 'booked', 'pending' );
+
+        return array(
+            'provider_state'        => $state,
+            'provider_state_active' => ( null !== $state && in_array( $state, $active_states, true ) ),
+        );
+    }
+
+    /**
+     * One booking group -> one normalized object.
+     *
+     * VERIFIED against Booking Activities 1.18.9: a group row carries its own
+     * stored `state` (model-install.php, BOOKACTI_TABLE_BOOKING_GROUPS) but NO
+     * start/end columns — those are MIN(event_start) / MAX(event_end) of its
+     * member bookings, which is exactly what is computed here from the members
+     * bookacti_wc_get_order_items_bookings() already returned.
+     *
+     * @param array $entry  { id, type: 'group', bookings: [...], booking_group: object|array }
+     * @param int   $order_item_id
+     * @param int   $order_id
+     * @return Securehold_Normalized_Booking
+     */
+    private function normalize_booking_group( array $entry, $order_item_id, $order_id ) {
+        $min_start = null;
+        $max_end   = null;
+        $all_cancelled = true;
+
+        foreach ( $entry['bookings'] as $member ) {
+            if ( ! empty( $member->event_start ) && ( null === $min_start || strcmp( $member->event_start, $min_start ) < 0 ) ) {
+                $min_start = $member->event_start;
+            }
+            if ( ! empty( $member->event_end ) && ( null === $max_end || strcmp( $member->event_end, $max_end ) > 0 ) ) {
+                $max_end = $member->event_end;
+            }
+            if ( ! isset( $member->state ) || 'cancelled' !== $member->state ) {
+                $all_cancelled = false;
+            }
+        }
+
+        $group_row   = isset( $entry['booking_group'] ) ? $entry['booking_group'] : null;
+        $group_state = is_object( $group_row ) && isset( $group_row->state ) ? $group_row->state : null;
+
+        // The group's own state is authoritative; members are only a fallback
+        // when the group row was not returned.
+        $cancelled = ( null !== $group_state ) ? ( 'cancelled' === $group_state ) : $all_cancelled;
+
+        $metadata = $this->state_metadata( null !== $group_state ? $group_state : ( $all_cancelled ? 'cancelled' : null ) );
+        $metadata['booking_group_id'] = (int) $entry['id'];
+        $end      = $this->normalize_datetime( $max_end );
+        if ( $end ) {
+            $metadata['booking_end'] = $end;
+        }
+
+        return new Securehold_Normalized_Booking(
+            self::PROVIDER_KEY,
+            (int) $entry['id'],
+            $order_id,
+            $order_item_id,
+            $this->normalize_datetime( $min_start ),
+            $cancelled ? 'cancelled' : 'active',
+            $metadata,
+            'booking_group'
         );
     }
 
@@ -209,6 +289,19 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
                 continue;
             }
 
+            // A member of a booking group is not its own Hold Group: the group
+            // is one indivisible object and Booking Activities has no group
+            // reschedule flow, so a member move triggers no automation.
+            if ( ! empty( $selected_bookings['bookings'][ $booking_id ]->group_id ) ) {
+                if ( function_exists( 'securehold_log' ) ) {
+                    securehold_log( 'Booking Activities: reschedule of a booking-group member ignored (no individual automation)', array(
+                        'order_id' => $order_id, 'booking_id' => $booking_id,
+                        'booking_group_id' => $selected_bookings['bookings'][ $booking_id ]->group_id,
+                    ), 'info' );
+                }
+                continue;
+            }
+
             $new_timestamp = self::resolve_new_timestamp( $change );
 
             if ( function_exists( 'securehold_log' ) ) {
@@ -245,6 +338,15 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
             return;
         }
 
+        if ( ! empty( $booking->group_id ) ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Booking Activities: cancellation of a booking-group member ignored (no individual automation)', array(
+                    'order_id' => $booking->order_id, 'booking_id' => $booking->id, 'booking_group_id' => $booking->group_id,
+                ), 'info' );
+            }
+            return;
+        }
+
         if ( function_exists( 'securehold_log' ) ) {
             securehold_log( 'Booking Activities: booking cancelled', array(
                 'order_id'   => $booking->order_id,
@@ -260,37 +362,43 @@ class Securehold_Booking_Activities_Provider implements Securehold_Booking_Provi
 
     /**
      * do_action( 'bookacti_booking_group_status_changed', $new_state, $booking_group, $group_bookings, $args )
-     * VERIFIED signature. Per the MVP policy, a booking group is NOT a Hold
-     * Group — cancellation is applied to each individual booking within it.
+     * VERIFIED signature (1.18.9). The group is ONE indivisible object: its
+     * cancellation targets ONLY its own Hold Group, never the member bookings.
      *
      * @param string $new_state
-     * @param object $booking_group
-     * @param array  $group_bookings  Individual booking objects in the group.
+     * @param object $booking_group  Has ->id and ->order_id (VERIFIED group columns).
+     * @param array  $group_bookings Member bookings (used only to find the order id as a fallback).
      * @param array  $args
      * @return void
      */
     public static function on_booking_group_status_changed( $new_state, $booking_group, $group_bookings, $args = array() ) {
-        if ( 'cancelled' !== $new_state || empty( $group_bookings ) || ! is_array( $group_bookings ) ) {
+        if ( 'cancelled' !== $new_state || empty( $booking_group->id ) ) {
             return;
         }
 
-        foreach ( $group_bookings as $booking ) {
-            if ( empty( $booking->id ) || empty( $booking->order_id ) ) {
-                continue;
+        $order_id = ! empty( $booking_group->order_id ) ? (int) $booking_group->order_id : 0;
+        if ( ! $order_id && is_array( $group_bookings ) ) {
+            foreach ( $group_bookings as $member ) {
+                if ( ! empty( $member->order_id ) ) {
+                    $order_id = (int) $member->order_id;
+                    break;
+                }
             }
+        }
+        if ( ! $order_id ) {
+            return;
+        }
 
-            if ( function_exists( 'securehold_log' ) ) {
-                securehold_log( 'Booking Activities: booking cancelled (via group cancellation)', array(
-                    'order_id'         => $booking->order_id,
-                    'booking_id'       => $booking->id,
-                    'booking_group_id' => isset( $booking_group->id ) ? $booking_group->id : null,
-                    'context'          => isset( $args['context'] ) ? $args['context'] : null,
-                ), 'info' );
-            }
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Booking Activities: booking group cancelled', array(
+                'order_id'         => $order_id,
+                'booking_group_id' => $booking_group->id,
+                'context'          => isset( $args['context'] ) ? $args['context'] : null,
+            ), 'info' );
+        }
 
-            if ( class_exists( 'Securehold_Booking_Integration_Manager' ) ) {
-                Securehold_Booking_Integration_Manager::handle_booking_cancelled( self::PROVIDER_KEY, $booking->id, $booking->order_id );
-            }
+        if ( class_exists( 'Securehold_Booking_Integration_Manager' ) ) {
+            Securehold_Booking_Integration_Manager::handle_booking_group_cancelled( self::PROVIDER_KEY, $booking_group->id, $order_id );
         }
     }
 

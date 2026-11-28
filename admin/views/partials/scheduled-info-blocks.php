@@ -10,7 +10,31 @@
  */
 
 if ( ! defined( 'ABSPATH' ) ) exit;
+
+$sh_date_provider = class_exists( 'Securehold_Integrations_Registry' ) ? Securehold_Integrations_Registry::get_date_provider() : null;
 ?>
+
+<?php if ( $sh_date_provider ) : ?>
+<!-- Integration-provided date: replaces the Date Meta Key for its own bookings -->
+<div class="sh-resolution-chain-box">
+    <div class="sh-resolution-chain-header">
+        <span class="dashicons dashicons-calendar-alt" style="color: #6366f1;"></span>
+        <strong><?php
+            /* translators: %s = integration name, e.g. Booking Activities */
+            printf( esc_html__( '%s booking date', 'securehold-security-deposit-holds' ), esc_html( $sh_date_provider['name'] ) );
+        ?></strong>
+    </div>
+    <p class="sh-resolution-chain-desc">
+        <?php
+        printf(
+            /* translators: %s = integration name */
+            esc_html__( 'For %s bookings, the Scheduled strategy uses the booking start date supplied by the integration (in the booking site\'s timezone). No Date Meta Key is needed. The chain below only applies to other products.', 'securehold-security-deposit-holds' ),
+            esc_html( $sh_date_provider['name'] )
+        );
+        ?>
+    </p>
+</div>
+<?php endif; ?>
 
 <!-- Date Resolution Chain Info Box -->
 <div class="sh-resolution-chain-box">

@@ -104,6 +104,7 @@ $options_to_delete = array(
     // Multi-Hold engine (WooCommerce Native Multi-Hold, 3.5.0+)
     'securehold_hold_structure',
     'securehold_multi_hold_grouping_source',
+    'securehold_quantity_handling',
 
     // Category & product rules
     'securehold_category_rules',
@@ -126,6 +127,7 @@ $options_to_delete = array(
     'securehold_excluded_products',
     'securehold_excluded_categories',
     'securehold_require_deposit_auth',
+    'securehold_collect_card_zero_total',
 
     // Logging
     'securehold_enable_logging',
@@ -136,6 +138,7 @@ $options_to_delete = array(
     'securehold_setup_modal_dismissed',
     'securehold_config_notice_dismissed',
     'securehold_wizard_completed',
+    'securehold_wizard_test_run',         // transient-style record of an interrupted configuration test
 
     // This opt-in flag itself
     'securehold_delete_data_on_uninstall',
@@ -156,18 +159,66 @@ $wpdb->query(
     )
 );
 
-// Drop custom tables
+// ── Authorized holds are NOT released by an uninstall ───────────────────────
+// This file makes no Stripe call: it cannot release or capture anything (the
+// plugin, its SDK and its keys are being removed). A hold that is still
+// Authorized therefore stays open at Stripe until it expires (about 7 days) or
+// is cancelled in the Stripe Dashboard, and the table that tracked it is
+// dropped just below. Before that happens, leave the information needed to
+// act on each of them where it survives the wipe: a WooCommerce order note
+// (order notes are WooCommerce data, never deleted here).
 $table_holds = $wpdb->prefix . 'securehold_holds';
-$table_logs = $wpdb->prefix . 'securehold_logs';
+$table_logs  = $wpdb->prefix . 'securehold_logs';
 
+if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table_holds ) ) === $table_holds ) {
+    $securehold_open_holds = $wpdb->get_results(
+        "SELECT order_id, intent_id, amount, currency, expires_at FROM `{$table_holds}` WHERE status = 'authorized' AND intent_id LIKE 'pi\\_%'"
+    );
+    if ( is_array( $securehold_open_holds ) ) {
+        foreach ( $securehold_open_holds as $securehold_open_hold ) {
+            $securehold_note = sprintf(
+                'SecureHold was uninstalled with "Delete all data". The authorization %1$s (%2$s %3$s) is still open at Stripe and is no longer tracked by WordPress. Cancel it in the Stripe Dashboard (Payments > %1$s > Cancel payment) or let it expire%4$s.',
+                $securehold_open_hold->intent_id,
+                $securehold_open_hold->amount,
+                $securehold_open_hold->currency,
+                ! empty( $securehold_open_hold->expires_at ) ? ' (SecureHold had set ' . $securehold_open_hold->expires_at . ' as the release date)' : ''
+            );
+            $securehold_order = function_exists( 'wc_get_order' ) ? wc_get_order( (int) $securehold_open_hold->order_id ) : false;
+            if ( $securehold_order ) {
+                $securehold_order->add_order_note( $securehold_note );
+            } else {
+                error_log( 'SecureHold uninstall (order ' . (int) $securehold_open_hold->order_id . '): ' . $securehold_note ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+            }
+        }
+    }
+}
+
+// Drop custom tables
 $wpdb->query("DROP TABLE IF EXISTS $table_holds");
 $wpdb->query("DROP TABLE IF EXISTS $table_logs");
 
-// Clear scheduled cron hooks
-wp_clear_scheduled_hook('securehold_create_holds_cron');
-wp_clear_scheduled_hook('securehold_auto_release_cron');
-wp_clear_scheduled_hook('securehold_maintenance_cron');
-wp_clear_scheduled_hook('securehold_trigger_scheduled_hold');
+// Clear scheduled cron hooks.
+//
+// wp_clear_scheduled_hook( $hook ) with no $args only removes events whose args
+// array is empty. 'securehold_trigger_scheduled_hold' events are always scheduled
+// with args (array( $order_id ) or array( $order_id, $group_key ), see
+// Securehold_Scheduler::scheduled_hold_args()), so that call matched none of them
+// and left every pending deferred hold in WP-Cron after the data was wiped (such
+// an event, fired after a reinstall, would create a hold from the order's stored
+// Stripe customer and payment method). wp_unschedule_hook() (WP 4.9+, plugin
+// requires 6.0+) removes every event of the hook whatever its args. Only reached
+// once both guards above have passed, so a preserved install keeps its pending
+// events together with its holds table.
+$securehold_cron_hooks = array(
+    'securehold_create_holds_cron',
+    'securehold_auto_release_cron',
+    'securehold_maintenance_cron',
+    'securehold_trigger_scheduled_hold',
+);
+
+foreach ( $securehold_cron_hooks as $securehold_cron_hook ) {
+    wp_unschedule_hook( $securehold_cron_hook );
+}
 
 // Delete SecureHold meta from every store that can hold it.
 //

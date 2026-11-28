@@ -98,6 +98,119 @@ class Securehold_Deposit_Computation_Service {
     }
 
     /**
+     * How a line item's quantity affects its deposit (option
+     * 'securehold_quantity_handling'):
+     *   - 'multiply'      (default, historical): unit deposit x quantity.
+     *   - 'once_per_item': the resolved deposit applies once per order line /
+     *                      Hold Group, whatever the quantity.
+     * Any other stored value is treated as the default.
+     *
+     * Only consulted where a quantity is applied at all (Per Item Aggregated,
+     * Multi-Hold Hold Groups, their checkout preview); Per Order never
+     * multiplied by quantity and is unaffected.
+     *
+     * @since 3.5.2
+     * @return string 'multiply' | 'once_per_item'
+     */
+    public static function quantity_handling() {
+        return ( 'once_per_item' === get_option( 'securehold_quantity_handling', 'multiply' ) ) ? 'once_per_item' : 'multiply';
+    }
+
+    /**
+     * Quantity of an order line that is still "live": WooCommerce quantity
+     * minus the quantity refunded on it (partial or full refunds). WooCommerce
+     * is the only source — a booking plugin that mirrors its own quantity from
+     * WooCommerce is never consulted. Never negative.
+     *
+     * @since 3.5.2
+     * @param WC_Order           $order
+     * @param WC_Order_Item|null $item
+     * @return int|float
+     */
+    public static function effective_item_quantity( $order, $item ) {
+        if ( ! $item || ! method_exists( $item, 'get_quantity' ) ) {
+            return 0;
+        }
+        $qty = $item->get_quantity();
+        if ( $order && method_exists( $order, 'get_qty_refunded_for_item' ) && method_exists( $item, 'get_id' ) ) {
+            $qty += $order->get_qty_refunded_for_item( $item->get_id() ); // refunded quantity is negative
+        }
+        return max( 0, $qty );
+    }
+
+    /**
+     * True when the order has nothing left to hold a deposit on: WooCommerce
+     * says it is Refunded, or it has product lines and every one of them is
+     * fully refunded (effective quantity 0). Used by every automatic hold
+     * creation path, so a full refund can never lead to a new authorization
+     * whatever hook or cron fires afterwards. Unknown data is never treated
+     * as refunded.
+     *
+     * @since 3.5.2
+     * @param WC_Order $order
+     * @return bool
+     */
+    public static function order_is_fully_refunded( $order ) {
+        if ( ! $order || ! is_object( $order ) ) {
+            return false;
+        }
+        if ( method_exists( $order, 'get_status' ) && 'refunded' === $order->get_status() ) {
+            return true;
+        }
+        if ( ! method_exists( $order, 'get_items' ) ) {
+            return false;
+        }
+        $items = $order->get_items( 'line_item' );
+        if ( empty( $items ) ) {
+            return false;
+        }
+        foreach ( $items as $item ) {
+            if ( self::effective_item_quantity( $order, $item ) > 0 ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * True when ONE order line is fully refunded. A line that cannot be found
+     * is not evidence of a refund.
+     *
+     * @since 3.5.2
+     * @param WC_Order $order
+     * @param int      $item_id
+     * @return bool
+     */
+    public static function item_is_fully_refunded( $order, $item_id ) {
+        if ( ! $order || ! method_exists( $order, 'get_item' ) || (int) $item_id <= 0 ) {
+            return false;
+        }
+        $item = $order->get_item( (int) $item_id );
+        if ( ! $item ) {
+            return false;
+        }
+        return self::effective_item_quantity( $order, $item ) <= 0;
+    }
+
+    /**
+     * The one multiplier every per-line deposit calculation applies to a unit
+     * deposit (checkout preview, order engine, every grouping policy), so the
+     * banner and the PaymentIntent can never disagree on quantity. It scales
+     * the RESOLVED unit amount only: a percentage rule is resolved to money
+     * first, so this never touches the percentage itself.
+     *
+     * @since 3.5.2
+     * @param int|float $qty Order line (or cart line) quantity.
+     * @return int|float Quantity itself ('multiply'), or 1/0 ('once_per_item').
+     */
+    public static function line_quantity_factor( $qty ) {
+        if ( 'once_per_item' === self::quantity_handling() ) {
+            return ( $qty > 0 ) ? 1 : 0;
+        }
+        return $qty;
+    }
+
+    /**
      * Compute the final deposit configuration for an order.
      *
      * If mode = per_order, returns the Config Resolver result unchanged.
@@ -137,6 +250,28 @@ class Securehold_Deposit_Computation_Service {
         $result = apply_filters( 'securehold_computation_aggregate', $result, $order, $mode );
 
         return $result;
+    }
+
+    /** True only inside compute_for_zero_total_cart(). */
+    private static $zero_total_context = false;
+
+    /**
+     * compute_for_cart() for a cart whose total is 0: percentage deposits resolve
+     * to exactly 0 (their base is 0) instead of the face value shown in the
+     * normal cart preview, so only a deposit that can really be positive counts.
+     * Same engine, one flag — no second calculation.
+     *
+     * @since 3.5.2
+     * @param array $cart_items
+     * @return array Same shape as compute_for_cart().
+     */
+    public static function compute_for_zero_total_cart( $cart_items ) {
+        self::$zero_total_context = true;
+        try {
+            return self::compute_for_cart( $cart_items );
+        } finally {
+            self::$zero_total_context = false;
+        }
     }
 
     /**
@@ -668,7 +803,7 @@ class Securehold_Deposit_Computation_Service {
             // null order → percentages fall back to face value via extract_display_amount().
             $item_config  = self::resolve_item_config( $product_id, null, $policy, $engine );
             $item_amount  = self::extract_display_amount( $item_config );
-            $contribution = $item_amount * $qty;
+            $contribution = $item_amount * self::line_quantity_factor( $qty );
 
             if ( $item_amount > 0 ) {
                 $has_hold = true;
@@ -701,7 +836,7 @@ class Securehold_Deposit_Computation_Service {
      *
      * For each line item:
      *   1. Resolve via Config Resolver (Product > Category > Global)
-     *   2. Calculate contribution = resolved_amount * qty
+     *   2. Calculate contribution = resolved_amount * qty (or x1 with quantity_handling() = once_per_item)
      *   3. Track strategy restrictiveness
      *
      * Final strategy = most restrictive across all items.
@@ -734,7 +869,7 @@ class Securehold_Deposit_Computation_Service {
             }
             $included_count++;
 
-            $qty        = $item->get_quantity();
+            $qty        = self::effective_item_quantity( $order, $item );
             $product    = wc_get_product( $product_id );
             $name       = $product ? $product->get_name() : '#' . $product_id;
 
@@ -742,7 +877,7 @@ class Securehold_Deposit_Computation_Service {
             // Legacy: always uses Product > Category > Global chain.
             $item_config    = self::resolve_item_config( $product_id, $order, $policy, $engine );
             $unit_amount    = (float) $item_config['deposit_amount_resolved'];
-            $contribution   = $unit_amount * $qty;
+            $contribution   = $unit_amount * self::line_quantity_factor( $qty );
             $item_timing    = $item_config['timing'];
             $item_prio      = isset( $strategy_table[ $item_timing ] )
                 ? $strategy_table[ $item_timing ]
@@ -1175,6 +1310,9 @@ class Securehold_Deposit_Computation_Service {
      * Extract display amount from a resolver config (cart context, no order).
      */
     private static function extract_display_amount( $config ) {
+        if ( self::$zero_total_context && ! empty( $config['deposit_amount'] ) && false !== strpos( (string) $config['deposit_amount'], '%' ) ) {
+            return 0; // A percentage of a total of 0 is 0: never shown at face value.
+        }
         $amount = isset( $config['deposit_amount_resolved'] ) ? (float) $config['deposit_amount_resolved'] : 0;
         if ( $amount <= 0 && ! empty( $config['deposit_amount'] ) ) {
             $cleaned = str_replace( '%', '', trim( $config['deposit_amount'] ) );
@@ -1189,6 +1327,9 @@ class Securehold_Deposit_Computation_Service {
     private static function parse_amount_for_comparison( $raw ) {
         if ( empty( $raw ) ) {
             return 0;
+        }
+        if ( self::$zero_total_context && false !== strpos( (string) $raw, '%' ) ) {
+            return 0; // A percentage of a total of 0 is 0.
         }
         $cleaned = str_replace( '%', '', trim( $raw ) );
         return is_numeric( $cleaned ) ? (float) $cleaned : 0;

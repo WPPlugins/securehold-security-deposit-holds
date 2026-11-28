@@ -55,6 +55,33 @@ $webhook_endpoint_id = get_option('securehold_webhook_endpoint_id', '');
         </div>
     <?php endif; ?>
 
+    <div class="wizard-help-box" style="background:#eff6ff;border-left:4px solid #2563eb;padding:1.5rem;border-radius:4px;margin-bottom:1.5rem;">
+        <h4 style="margin-top:0;color:#1e40af;font-size:1.1rem;">
+            <span class="dashicons dashicons-admin-generic" style="margin-right:5px;"></span>
+            <?php echo $webhook_configured
+                ? esc_html__('Automatic Configuration (Reconfigure)', 'securehold-security-deposit-holds')
+                : esc_html__('Automatic Configuration (Recommended)', 'securehold-security-deposit-holds'); ?>
+        </h4>
+
+        <p style="color:#1e3a8a;margin-bottom:1rem;">
+            <?php esc_html_e('This will create or configure the Stripe webhook endpoint via the API, and save its signing secret for you. If it does not work, use the manual configuration below.', 'securehold-security-deposit-holds'); ?>
+        </p>
+
+        <form method="post" action="">
+            <?php wp_nonce_field('securehold_wizard_nonce'); ?>
+            <input type="hidden" name="securehold_wizard_action" value="auto_configure_webhook">
+            <button type="submit" class="sh-btn sh-btn-secondary">
+                <?php echo $webhook_configured
+                    ? esc_html__('Reconfigure Webhook Automatically', 'securehold-security-deposit-holds')
+                    : esc_html__('Auto-Configure Webhook', 'securehold-security-deposit-holds'); ?>
+            </button>
+        </form>
+
+        <p style="margin-top:12px;color:#1e3a8a;font-size:13px;">
+            <?php esc_html_e('Tip: In Stripe, keep only one active endpoint for this URL to avoid signature errors.', 'securehold-security-deposit-holds'); ?>
+        </p>
+    </div>
+
     <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:1.5rem;border-radius:8px;margin-bottom:1.5rem;">
 
         <h4 style="margin-top:0;font-size:1.1rem;color:#334155;">
@@ -98,6 +125,10 @@ $webhook_endpoint_id = get_option('securehold_webhook_endpoint_id', '');
         </p>
     </div>
 
+    <h3 style="margin:0 0 0.75rem;font-size:1.1rem;color:#334155;">
+        <?php esc_html_e('Manual configuration (fallback)', 'securehold-security-deposit-holds'); ?>
+    </h3>
+
     <div style="background:#f8fafc;border:1px solid #e2e8f0;padding:1.5rem;border-radius:8px;margin-bottom:1.5rem;">
         <h4 style="margin-top:0;font-size:1.1rem;color:#334155;">
             <span class="dashicons dashicons-shield" style="margin-right:6px;"></span>
@@ -111,7 +142,7 @@ $webhook_endpoint_id = get_option('securehold_webhook_endpoint_id', '');
             </h4>
         
             <ol style="margin:0 0 12px 18px; color:#1e3a8a; line-height:1.9;">
-                <li><?php esc_html_e('Open Stripe Webhooks using the button above.', 'securehold-security-deposit-holds'); ?></li>
+                <li><?php esc_html_e('Open Stripe Webhooks using the button below.', 'securehold-security-deposit-holds'); ?></li>
                 <li><?php esc_html_e('Find the endpoint that matches this URL:', 'securehold-security-deposit-holds'); ?></li>
             </ol>
         
@@ -165,39 +196,6 @@ $webhook_endpoint_id = get_option('securehold_webhook_endpoint_id', '');
                 <?php esc_html_e('Save Webhook Secret', 'securehold-security-deposit-holds'); ?>
             </button>
         </form>
-    </div>
-
-    <div class="wizard-help-box" style="background:#eff6ff;border-left:4px solid #2563eb;padding:1.5rem;border-radius:4px;margin-bottom:1.5rem;">
-        <h4 style="margin-top:0;color:#1e40af;font-size:1.1rem;">
-            <span class="dashicons dashicons-admin-generic" style="margin-right:5px;"></span>
-            <?php echo $webhook_configured
-                ? esc_html__('Automatic Configuration (Reconfigure)', 'securehold-security-deposit-holds')
-                : esc_html__('Automatic Configuration (Recommended)', 'securehold-security-deposit-holds'); ?>
-        </h4>
-
-        <p style="color:#1e3a8a;margin-bottom:1rem;">
-            <?php esc_html_e('This will create or configure the Stripe webhook endpoint via the API.', 'securehold-security-deposit-holds'); ?>
-        </p>
-
-        <a href="<?php echo esc_url($stripe_webhooks_url); ?>" target="_blank" rel="noopener"
-           class="sh-btn sh-btn-secondary" style="margin-bottom:12px; display:inline-flex; align-items:center; gap:8px;">
-            <span class="dashicons dashicons-external"></span>
-            <?php esc_html_e('Open Stripe Webhooks', 'securehold-security-deposit-holds'); ?>
-        </a>
-
-        <form method="post" action="">
-            <?php wp_nonce_field('securehold_wizard_nonce'); ?>
-            <input type="hidden" name="securehold_wizard_action" value="auto_configure_webhook">
-            <button type="submit" class="sh-btn sh-btn-secondary">
-                <?php echo $webhook_configured
-                    ? esc_html__('Reconfigure Webhook Automatically', 'securehold-security-deposit-holds')
-                    : esc_html__('Auto-Configure Webhook', 'securehold-security-deposit-holds'); ?>
-            </button>
-        </form>
-
-        <p style="margin-top:12px;color:#1e3a8a;font-size:13px;">
-            <?php esc_html_e('Tip: In Stripe, keep only one active endpoint for this URL to avoid signature errors.', 'securehold-security-deposit-holds'); ?>
-        </p>
     </div>
 
     <div class="wizard-actions">

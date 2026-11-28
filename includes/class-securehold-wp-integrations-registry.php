@@ -27,6 +27,10 @@
  *   'grouping_source_key'   => string|null  Matches
  *                                       Securehold_Multi_Hold::grouping_source()
  *                                       values when multi_hold_capable is true.
+ *   'provides_normalized_date' => bool  True when the integration hands the
+ *                                       Scheduled strategy a normalized booking
+ *                                       date itself (so no Date Meta Key is
+ *                                       needed for the items it groups).
  *   'status'                => string  'available' | 'coming_soon' | 'not_detected'.
  *   'status_label'          => string|null  Override for the status badge text.
  *   'config_note'           => string|null  Short note shown under the card
@@ -72,6 +76,7 @@ class Securehold_Integrations_Registry {
                 'tier'               => 'free',
                 'multi_hold_capable' => false,
                 'grouping_source_key' => null,
+                'provides_normalized_date' => false,
                 'status'             => 'available',
                 'status_label'       => null,
                 'config_note'        => null,
@@ -81,6 +86,71 @@ class Securehold_Integrations_Registry {
         }
 
         return $normalized;
+    }
+
+    /**
+     * The integration currently supplying the Scheduled strategy's date, if any.
+     *
+     * Non-null only when an integration that declares 'provides_normalized_date'
+     * is the ACTIVE grouping source AND Multi-Hold can really originate groups
+     * (PRO capability + "Multiple Hold Groups"). Only then does its own date
+     * replace the Date Meta Key for the items it groups; in every other
+     * configuration the Date Meta Key keeps its historical meaning.
+     *
+     * @since 3.5.2
+     * @return array|null The normalized integration declaration, or null.
+     */
+    public static function get_date_provider() {
+        if ( ! class_exists( 'Securehold_Multi_Hold' ) || ! Securehold_Multi_Hold::may_create_multiple_groups() ) {
+            return null;
+        }
+        $source = Securehold_Multi_Hold::grouping_source();
+        foreach ( self::get_all() as $integration ) {
+            if ( ! empty( $integration['provides_normalized_date'] )
+                && ! empty( $integration['multi_hold_capable'] )
+                && ! empty( $integration['grouping_source_key'] )
+                && $integration['grouping_source_key'] === $source ) {
+                return $integration;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Booking Activities keeps its OWN business timezone setting (default: the
+     * PHP timezone when BA first initialised, i.e. UTC on a fresh WordPress) and
+     * does not follow later changes of the WordPress timezone. Its event times
+     * are naive wall-clock values in THAT timezone — BA's own deadlines and
+     * "started events" logic read them that way, and so does SecureHold's
+     * adapter. When the two timezones differ, a booking shown by BA as 23:45
+     * is 23:45 in the BA timezone, which is a different clock time in the
+     * WordPress timezone. This returns a short explanation for the Integrations
+     * card in that case, null when they agree (or cannot be compared).
+     *
+     * @since 3.5.2
+     * @return string|null
+     */
+    public static function booking_activities_timezone_note() {
+        if ( ! function_exists( 'bookacti_get_setting_value' ) || ! function_exists( 'wp_timezone' ) ) {
+            return null;
+        }
+        $ba_name = bookacti_get_setting_value( 'bookacti_general_settings', 'timezone' );
+        try {
+            $ba_tz = new DateTimeZone( (string) $ba_name );
+        } catch ( \Exception $e ) {
+            return null;
+        }
+        $wp_tz = wp_timezone();
+        $now   = new DateTime( 'now' );
+        if ( $ba_tz->getOffset( $now ) === $wp_tz->getOffset( $now ) ) {
+            return null;
+        }
+        return sprintf(
+            /* translators: 1: Booking Activities timezone, 2: WordPress timezone */
+            __( 'Timezone mismatch: Booking Activities is set to %1$s, WordPress to %2$s. SecureHold reads booking times in the Booking Activities timezone, exactly like Booking Activities does, so a booking can appear at a different clock time in the WordPress timezone. Set both to the same timezone (Booking Activities > Settings > General) for matching times.', 'securehold-security-deposit-holds' ),
+            (string) $ba_name,
+            function_exists( 'wp_timezone_string' ) ? wp_timezone_string() : $wp_tz->getName()
+        );
     }
 
     /**
@@ -151,21 +221,25 @@ class Securehold_Integrations_Registry {
             ),
         );
 
-        // Booking Activities — code present in the repo (see
-        // includes/booking-integrations/), deliberately NOT loaded nor
-        // registered in this release pending review. No claim of
-        // partnership, certification or readiness (mission section 16).
+        // Booking Activities — available since 3.6.0 (the adapter is loaded by the
+        // bootstrap). A build that does not load the provider class still reports
+        // "Coming soon". No claim of partnership or certification.
+        $ba_booted = class_exists( 'Securehold_Booking_Activities_Provider' );
         $integrations[] = array(
             'slug'               => 'booking-activities',
             'name'               => __( 'Booking Activities', 'securehold-security-deposit-holds' ),
-            'description'        => __( 'A native Multi-Hold grouping source for Booking Activities bookings is in development.', 'securehold-security-deposit-holds' ),
+            'description'        => $ba_booted
+                ? __( 'Each Booking Activities booking can originate its own Hold Group (Multiple Hold Groups, SecureHold PRO).', 'securehold-security-deposit-holds' )
+                : __( 'A native Multi-Hold grouping source for Booking Activities bookings is in development.', 'securehold-security-deposit-holds' ),
             'is_native'          => false,
             'plugin_detected'    => function_exists( 'bookacti_wc_get_order_items_bookings' ),
             'tier'               => 'pro',
-            'multi_hold_capable' => false, // not registered/active in this release — see status
+            'multi_hold_capable' => $ba_booted,
             'grouping_source_key' => 'booking_activities',
-            'status'             => 'coming_soon',
-            'status_label'       => __( 'Coming soon', 'securehold-security-deposit-holds' ),
+            'provides_normalized_date' => $ba_booted,
+            'config_note'        => $ba_booted ? self::booking_activities_timezone_note() : null,
+            'status'             => $ba_booted ? 'available' : 'coming_soon',
+            'status_label'       => $ba_booted ? __( 'Available', 'securehold-security-deposit-holds' ) : __( 'Coming soon', 'securehold-security-deposit-holds' ),
         );
 
         // SecureHold Stripe App — optional, external. No install detection:

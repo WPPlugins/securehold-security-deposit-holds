@@ -24,6 +24,7 @@ class Securehold_Admin
         add_action('wp_ajax_securehold_capture_hold', array($this, 'handle_capture_hold'));
         add_action('wp_ajax_securehold_release_hold', array($this, 'handle_release_hold'));
         add_action('wp_ajax_securehold_cancel_schedule', array($this, 'handle_cancel_scheduled_hold'));
+        add_action('wp_ajax_securehold_recreate_hold', array($this, 'handle_recreate_hold'));
         add_action('wp_ajax_securehold_diagnose_deposit', array($this, 'handle_diagnose_deposit'));
         add_action('wp_ajax_securehold_diagnose_order_stripe', array($this, 'ajax_diagnose_order_stripe'));
         add_action('wp_ajax_securehold_create_hold_manual', array($this, 'ajax_create_hold_manual'));
@@ -840,8 +841,8 @@ class Securehold_Admin
             ?></strong>
                 — <?php 
             \printf(
-                /* translators: %s is the booking ID */
-                esc_html__('Booking #%s', 'securehold-security-deposit-holds'),
+                /* translators: %s is the booking or booking group ID */
+                isset($sh_booking_meta['kind']) && 'booking_group' === $sh_booking_meta['kind'] ? esc_html__('Booking group #%s', 'securehold-security-deposit-holds') : esc_html__('Booking #%s', 'securehold-security-deposit-holds'),
                 esc_html($sh_booking_meta['booking_id'])
             );
             ?>
@@ -853,7 +854,7 @@ class Securehold_Admin
                 ?>
                     <?php 
                 $sh_booking_ts = \strtotime($sh_booking_meta['booking_start']);
-                echo $sh_booking_ts ? esc_html(date_i18n(get_option('date_format') . ' ' . get_option('time_format'), $sh_booking_ts)) : esc_html($sh_booking_meta['booking_start']);
+                echo $sh_booking_ts ? esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), $sh_booking_ts)) : esc_html($sh_booking_meta['booking_start']);
                 ?>
                 <?php 
             }
@@ -926,7 +927,7 @@ class Securehold_Admin
             esc_html_e('Expires:', 'securehold-security-deposit-holds');
             ?></strong>
                 <?php 
-            echo esc_html(date_i18n(get_option('date_format') . ' ' . get_option('time_format'), \strtotime($deposit->expires_at)));
+            echo esc_html(securehold_format_utc_datetime($deposit->expires_at));
             ?>
             </div>
             <?php 
@@ -941,7 +942,10 @@ class Securehold_Admin
             esc_html_e('Scheduled for:', 'securehold-security-deposit-holds');
             ?></strong>
                 <?php 
-            echo esc_html(date_i18n(get_option('date_format') . ' ' . get_option('time_format'), \strtotime($deposit->scheduled_for)));
+            // scheduled_for is stored in UTC; wp_date() renders it in the WordPress timezone. 
+            ?>
+                <?php 
+            echo esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), \strtotime($deposit->scheduled_for . ' UTC')));
             ?>
             </div>
             <?php 
@@ -963,6 +967,30 @@ class Securehold_Admin
                 </button>
             </div>
             <?php 
+        }
+        ?>
+
+            <?php 
+        // Manual "Recreate Hold" (Booking Integrations): only on the group's
+        // LATEST hold, only when it ended released/cancelled and its booking
+        // is active again. Never automatic.
+        if (\in_array($deposit->status, array('released', 'cancelled'), \true) && !empty($deposit->group_key) && self::load_hold_recreation()) {
+            $sh_recreate = \Securehold_Booking_Hold_Recreation::eligibility($deposit->order_id, $deposit->group_key);
+            if ($sh_recreate['ok'] && (int) $sh_recreate['hold']->id === (int) $deposit->id) {
+                ?>
+            <div style="border-top: 1px solid #eee; padding-top: 10px; margin-bottom: 10px;">
+                <button type="button" class="button button-small sh-btn-recreate-hold"
+                        data-id="<?php 
+                echo esc_attr($deposit->id);
+                ?>"
+                        style="width:100%; text-align:center;">
+                    <?php 
+                esc_html_e('Recreate Hold', 'securehold-security-deposit-holds');
+                ?>
+                </button>
+            </div>
+                <?php 
+            }
         }
         ?>
 
@@ -1664,6 +1692,53 @@ class Securehold_Admin
         wp_send_json_success(['message' => __('Schedule cancelled.', 'securehold-security-deposit-holds')]);
     }
     /**
+     * @return bool Whether the manual hold re-creation service is available.
+     */
+    private static function load_hold_recreation()
+    {
+        if (!\class_exists('Securehold_Booking_Hold_Recreation') && \defined('SECUREHOLD_PLUGIN_DIR')) {
+            $file = \SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-securehold-booking-hold-recreation.php';
+            if (\file_exists($file)) {
+                require_once $file;
+            }
+        }
+        return \class_exists('Securehold_Booking_Hold_Recreation');
+    }
+    /**
+     * AJAX: manually create a NEW hold now for a Booking Integrations Hold
+     * Group whose booking is active again and whose latest hold is
+     * released/cancelled. The previous hold row is never modified.
+     *
+     * @since 3.5.1
+     */
+    public function handle_recreate_hold()
+    {
+        check_ajax_referer('securehold_recreate_hold_nonce', 'nonce');
+        if (!current_user_can('manage_woocommerce')) {
+            wp_send_json_error(array('message' => __('Permission denied.', 'securehold-security-deposit-holds')));
+        }
+        $deposit_id = isset($_POST['deposit_id']) ? \intval($_POST['deposit_id']) : 0;
+        if ($deposit_id <= 0) {
+            wp_send_json_error(array('message' => __('Invalid deposit ID.', 'securehold-security-deposit-holds')));
+        }
+        if (!\class_exists('SecureHold_DB') && \defined('SECUREHOLD_PLUGIN_DIR')) {
+            require_once \SECUREHOLD_PLUGIN_DIR . 'includes/database/class-securehold-wp-db.php';
+        }
+        if (!\class_exists('Securehold_Scheduler') && \defined('SECUREHOLD_PLUGIN_DIR')) {
+            require_once \SECUREHOLD_PLUGIN_DIR . 'includes/cron/class-securehold-wp-scheduler.php';
+        }
+        $deposit = \SecureHold_DB::get_hold($deposit_id);
+        if (!$deposit || empty($deposit->group_key) || !self::load_hold_recreation()) {
+            wp_send_json_error(array('message' => __('This hold cannot be re-created.', 'securehold-security-deposit-holds')));
+        }
+        $result = \Securehold_Booking_Hold_Recreation::recreate($deposit->order_id, $deposit->group_key, $deposit_id);
+        \securehold_log('Manual hold re-creation', array('order_id' => $deposit->order_id, 'group_key' => $deposit->group_key, 'from_hold' => $deposit_id, 'code' => $result['code'], 'new_hold' => $result['hold_id']), $result['success'] ? 'info' : 'warning');
+        if ($result['success']) {
+            wp_send_json_success(array('message' => \Securehold_Booking_Hold_Recreation::message_for('created'), 'hold_id' => $result['hold_id']));
+        }
+        wp_send_json_error(array('message' => \Securehold_Booking_Hold_Recreation::message_for($result['code'])));
+    }
+    /**
      * Ensure the email manager and all email class files are loaded.
      *
      * In AJAX requests the normal plugin bootstrap may skip the email file
@@ -2174,6 +2249,17 @@ class Securehold_Admin
         }
         $deposit = \SecureHold_DB::get_deposit($order_id);
         if (!$deposit) {
+            // Deposit due but no reusable Stripe payment method: say so on the order itself.
+            $sh_order = wc_get_order($order_id);
+            if ($sh_order && \class_exists('Securehold_Payment_Method_Requirement') && \Securehold_Payment_Method_Requirement::is_not_secured($sh_order)) {
+                ?>
+                <tr><td class="label" colspan="2" style="border-top: 1px solid #eee; padding-top:10px; text-align:right;"><strong style="color:#b32d2e;"><?php 
+                esc_html_e('Security deposit required but not secured', 'securehold-security-deposit-holds');
+                ?></strong><br><small style="color:#999; font-weight:normal;"><?php 
+                esc_html_e('No reusable Stripe payment method is available for this order.', 'securehold-security-deposit-holds');
+                ?></small></td></tr>
+                <?php 
+            }
             return;
         }
         $currency = $deposit->currency ? $deposit->currency : get_woocommerce_currency();
@@ -2182,8 +2268,33 @@ class Securehold_Admin
         $remaining_amount = $auth_amount - $captured_amount;
         $label_style = 'text-align:right; width:50%;';
         $value_style = 'text-align:right;';
+        // Only an hold that reached Stripe is an "Authorized Deposit". A
+        // Scheduled one is announced as such; every other state that never
+        // held funds (pending, failed, cancelled...) shows no row at all.
+        $sh_was_authorized = \in_array($deposit->status, array('authorized', 'captured', 'released'), \true);
+        if (!$sh_was_authorized && 'scheduled' !== $deposit->status) {
+            return;
+        }
         ?>
         <tr><td class="label" colspan="2" style="border-bottom: 1px solid #eee; padding-top:10px;"></td></tr>
+        <?php 
+        if (!$sh_was_authorized) {
+            ?>
+        <tr><td class="label" style="<?php 
+            echo esc_attr($label_style);
+            ?>"><strong><?php 
+            esc_html_e('Scheduled Deposit:', 'securehold-security-deposit-holds');
+            ?></strong><br><small style="color: #999; font-weight: normal;"><?php 
+            esc_html_e('(Not authorized yet)', 'securehold-security-deposit-holds');
+            ?></small></td><td width="1%" style="<?php 
+            echo esc_attr($value_style);
+            ?>"><?php 
+            echo wp_kses_post(wc_price($auth_amount, array('currency' => $currency)));
+            ?></td></tr>
+        <?php 
+            return;
+        }
+        ?>
         <tr><td class="label" style="<?php 
         echo esc_attr($label_style);
         ?>"><strong><?php 
@@ -2340,7 +2451,7 @@ class Securehold_Admin
         wp_enqueue_style('securehold-design-system', \SECUREHOLD_PLUGIN_URL . 'assets/css/securehold-wp-design-system.css', array(), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/css/securehold-wp-design-system.css') ?: \SECUREHOLD_VERSION);
         wp_enqueue_style('securehold-admin', \SECUREHOLD_PLUGIN_URL . 'assets/css/admin.css', array('securehold-design-system', 'woocommerce_admin_styles'), \SECUREHOLD_VERSION);
         wp_enqueue_script('securehold-admin-js', \SECUREHOLD_PLUGIN_URL . 'assets/js/admin.js', array('jquery', 'selectWoo'), \filemtime(\SECUREHOLD_PLUGIN_DIR . 'assets/js/admin.js') ?: \SECUREHOLD_VERSION, \true);
-        $unified_params = array('ajaxurl' => admin_url('admin-ajax.php'), 'captureTiming' => get_option('securehold_capture_timing', 'immediate'), 'nonces' => array('testConfig' => wp_create_nonce('securehold_test_config'), 'emails' => wp_create_nonce('securehold_emails_nonce'), 'capture' => wp_create_nonce('securehold_capture_nonce'), 'release' => wp_create_nonce('securehold_release_nonce'), 'cancelSchedule' => wp_create_nonce('securehold_cancel_schedule_nonce'), 'diagnose' => wp_create_nonce('securehold_diagnose_nonce'), 'productSearch' => wp_create_nonce('securehold_search_products'), 'productConfig' => wp_create_nonce('securehold_product_settings'), 'categoryConfig' => wp_create_nonce('securehold_category_settings'), 'categorySearch' => wp_create_nonce('securehold_search_categories'), 'simulateProduct' => wp_create_nonce('securehold_simulate_product'), 'simulateCart' => wp_create_nonce('securehold_simulate_cart')), 'i18n' => array(
+        $unified_params = array('ajaxurl' => admin_url('admin-ajax.php'), 'captureTiming' => get_option('securehold_capture_timing', 'immediate'), 'nonces' => array('testConfig' => wp_create_nonce('securehold_test_config'), 'emails' => wp_create_nonce('securehold_emails_nonce'), 'capture' => wp_create_nonce('securehold_capture_nonce'), 'release' => wp_create_nonce('securehold_release_nonce'), 'cancelSchedule' => wp_create_nonce('securehold_cancel_schedule_nonce'), 'recreateHold' => wp_create_nonce('securehold_recreate_hold_nonce'), 'diagnose' => wp_create_nonce('securehold_diagnose_nonce'), 'productSearch' => wp_create_nonce('securehold_search_products'), 'productConfig' => wp_create_nonce('securehold_product_settings'), 'categoryConfig' => wp_create_nonce('securehold_category_settings'), 'categorySearch' => wp_create_nonce('securehold_search_categories'), 'simulateProduct' => wp_create_nonce('securehold_simulate_product'), 'simulateCart' => wp_create_nonce('securehold_simulate_cart')), 'i18n' => array(
             'copied' => __('Copied!', 'securehold-security-deposit-holds'),
             'testCompleted' => __('Test Completed', 'securehold-security-deposit-holds'),
             'confirmCapture' => __('Are you sure you want to capture this amount?', 'securehold-security-deposit-holds'),
@@ -2366,6 +2477,20 @@ class Securehold_Admin
             'confirmResetCategory' => __('Are you sure you want to remove the rule for this category? It will fall back to global defaults.', 'securehold-security-deposit-holds'),
             'installing' => __('Installing...', 'securehold-security-deposit-holds'),
         ));
+        // Integration supplying its own normalized date for Scheduled (Booking
+        // Activities as active Grouping Source): the Date Meta Key becomes optional.
+        $sh_date_provider = \class_exists('Securehold_Integrations_Registry') ? \Securehold_Integrations_Registry::get_date_provider() : null;
+        if ($sh_date_provider) {
+            $unified_params['dateProvider'] = array(
+                'active' => \true,
+                'name' => $sh_date_provider['name'],
+                'fallbackKey' => (string) get_option('securehold_date_field_key', '_checkout_date'),
+                'optionalLabel' => __('(optional)', 'securehold-security-deposit-holds'),
+                /* translators: %s = integration name, e.g. Booking Activities */
+                'note' => \sprintf(__('Not used with %1$s. The booking date is provided automatically. This key only applies to other products.', 'securehold-security-deposit-holds'), $sh_date_provider['name']),
+                'placeholder' => \sprintf(__('Not needed for %s bookings', 'securehold-security-deposit-holds'), $sh_date_provider['name']),
+            );
+        }
         wp_localize_script('securehold-admin-js', 'secureholdAdminParams', $unified_params);
         // Admin page URLs for diagnostic action links (no secrets exposed)
         wp_localize_script('securehold-admin-js', 'secureholdDiagUrls', array('settings' => admin_url('admin.php?page=securehold-settings'), 'logs' => admin_url('admin.php?page=securehold-logs'), 'healthCheck' => admin_url('admin.php?page=securehold-health')));
@@ -2844,7 +2969,7 @@ class Securehold_Admin
                     \false
                 );
                 if ($count > 0) {
-                    $add_detail(__('Next scheduled hold', 'securehold-security-deposit-holds'), \true, date_i18n(get_option('date_format') . ' ' . get_option('time_format'), $next), '', \false);
+                    $add_detail(__('Next scheduled hold', 'securehold-security-deposit-holds'), \true, wp_date(get_option('date_format') . ' ' . get_option('time_format'), $next), '', \false);
                 }
                 set_transient('securehold_cron_test_notice_' . get_current_user_id(), array('success' => !$has_errors, 'message' => !$has_errors ? __('Scheduled tasks are correctly configured.', 'securehold-security-deposit-holds') : __('Some scheduled task checks failed.', 'securehold-security-deposit-holds'), 'details' => $details), 60);
                 wp_safe_redirect(admin_url('admin.php?page=securehold-health'));

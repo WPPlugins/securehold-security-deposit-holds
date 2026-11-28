@@ -193,6 +193,37 @@ if ( ! defined( 'ABSPATH' ) ) exit;
                 </p>
             </div>
         </div>
+
+        <!-- Quantity handling: how a line's quantity affects its deposit (Per Item Aggregated / Multi-Hold) -->
+        <?php $quantity_handling = ( 'once_per_item' === get_option( 'securehold_quantity_handling', 'multiply' ) ) ? 'once_per_item' : 'multiply'; ?>
+        <h4 class="sh-section-heading" style="margin-top: 1.5rem;">
+            <?php esc_html_e( 'Quantity handling', 'securehold-security-deposit-holds' ); ?>
+        </h4>
+        <input type="hidden"
+               id="sh-quantity-handling"
+               name="securehold_quantity_handling"
+               value="<?php echo esc_attr( $quantity_handling ); ?>">
+        <div class="sh-rule-option-group">
+            <div class="sh-rule-option sh-rule-option--selectable <?php echo $quantity_handling === 'multiply' ? 'sh-rule-option--active' : ''; ?>"
+                 data-group="sh-quantity-handling" data-value="multiply">
+                <div>
+                    <strong><?php esc_html_e( 'Multiply deposit by quantity', 'securehold-security-deposit-holds' ); ?></strong>
+                    <span class="sh-recommended-badge"><?php esc_html_e( 'Default', 'securehold-security-deposit-holds' ); ?></span>
+                    <p class="description"><?php esc_html_e( 'A line of quantity 3 holds three times the deposit. Historical behavior.', 'securehold-security-deposit-holds' ); ?></p>
+                </div>
+            </div>
+            <div class="sh-rule-option sh-rule-option--selectable <?php echo $quantity_handling === 'once_per_item' ? 'sh-rule-option--active' : ''; ?>"
+                 data-group="sh-quantity-handling" data-value="once_per_item">
+                <div>
+                    <strong><?php esc_html_e( 'Apply deposit once per order item', 'securehold-security-deposit-holds' ); ?></strong>
+                    <p class="description"><?php esc_html_e( 'The deposit is held once per order line (per Hold Group), whatever its quantity. Useful when several people share one item, such as one lodging or one vehicle.', 'securehold-security-deposit-holds' ); ?></p>
+                </div>
+            </div>
+        </div>
+        <p class="description" style="margin-top: 8px;">
+            <span class="dashicons dashicons-info-outline sh-policy-help-icon"></span>
+            <?php esc_html_e( 'Applies where a quantity is used: Per Item Aggregated and Multiple Hold Groups. Per Order never multiplies by quantity.', 'securehold-security-deposit-holds' ); ?>
+        </p>
         <div class="sh-divider-gradient"></div>
 
         <!-- Hold Structure Section (Multi-Hold engine) -->
@@ -465,6 +496,34 @@ if ( ! defined( 'ABSPATH' ) ) exit;
         </div>
 
         <div class="sh-divider-gradient"></div>
+
+        <!-- Card collection for zero-total orders (opt-in) -->
+        <h3 class="sh-section-heading">
+            <span class="dashicons dashicons-id-alt" style="color: var(--sh-gray-600);"></span>
+            <?php esc_html_e( 'Card collection for free orders', 'securehold-security-deposit-holds' ); ?>
+        </h3>
+
+        <?php $collect_card_zero_total = get_option( 'securehold_collect_card_zero_total', '' ); ?>
+        <div style="margin-bottom: 2rem;">
+            <div class="sh-input-field">
+                <label class="sh-toggle-row" style="display:flex;align-items:center;gap:0.75rem;cursor:pointer;">
+                    <input type="checkbox"
+                           name="securehold_collect_card_zero_total"
+                           value="1"
+                           <?php checked( $collect_card_zero_total, '1' ); ?>>
+                    <span class="sh-label-modern" style="margin:0;cursor:pointer;">
+                        <?php esc_html_e( 'Ask for a card when a free order has a security deposit', 'securehold-security-deposit-holds' ); ?>
+                    </span>
+                </label>
+                <p class="description" style="margin-top:0.5rem;">
+                    <span class="dashicons dashicons-info-outline" style="font-size:14px;width:14px;height:14px;vertical-align:middle;color:var(--sh-gray-400);"></span>
+                    <?php esc_html_e( 'When an order has nothing to pay (free product, 100% coupon) but a security deposit above zero applies, Stripe is shown at checkout, and only Stripe, to securely save a card for the deposit. Nothing is charged at checkout: not the order, and not the deposit. The hold is created later on the saved card.', 'securehold-security-deposit-holds' ); ?>
+                </p>
+                <p class="description" style="margin-top:0.5rem;">
+                    <?php esc_html_e( 'When disabled (default), checkout is left exactly as WooCommerce builds it. A free order without a saved Stripe card is accepted, but its deposit is flagged "required but not secured" and no hold is created.', 'securehold-security-deposit-holds' ); ?>
+                </p>
+            </div>
+        </div>
 
         <!-- Deposit Failure Handling Section -->
         <h3 class="sh-section-heading">

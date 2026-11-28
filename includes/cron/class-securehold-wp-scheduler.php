@@ -384,6 +384,12 @@ class Securehold_Scheduler {
             return;
         }
 
+        // Failed / cancelled / refunded / trashed orders are already vetoed by
+        // is_automatic_creation_blocked() above (3.5.4): the event is consumed and the
+        // hold rows are left untouched, because 'failed' and 'trash' are recoverable.
+        // The r18 QA build cancelled the placeholders here instead; that behaviour is
+        // NOT carried over so that PRO's failed-order recovery keeps working.
+
         // Downgrade safety: a deferred hold scheduled by PRO must not run in FREE if PRO
         // automations are no longer active. Skip cleanly without touching the DB row or
         // calling Stripe, so it can be re-processed if PRO is re-enabled.
@@ -878,6 +884,24 @@ class Securehold_Scheduler {
     }
 
     /**
+     * True when the administrator's explicit "Create hold" click may bypass a status veto for
+     * this order: the click flag is set AND the order's current status is one of $statuses.
+     * A trashed order or a checkout draft is never in these lists, so it stays refused.
+     *
+     * @since 3.6.0
+     * @param int      $order_id
+     * @param string[] $statuses WooCommerce statuses (without the wc- prefix) the click may override.
+     * @return bool
+     */
+    private static function manual_override_applies( $order_id, array $statuses ) {
+        if ( ! self::$manual_admin_creation || ! function_exists( 'wc_get_order' ) ) {
+            return false;
+        }
+        $order = wc_get_order( (int) $order_id );
+        return is_object( $order ) && method_exists( $order, 'get_status' ) && in_array( (string) $order->get_status(), $statuses, true );
+    }
+
+    /**
      * Whether an integration forbids AUTOMATIC hold creation for this order
      * (filter securehold_block_automatic_hold). Always false during the admin's
      * explicit "Create hold" action.
@@ -1061,6 +1085,32 @@ class Securehold_Scheduler {
             return false;
         }
 
+        // ── Fully refunded: never eligible for an automatic hold ──
+        // Runs before every other path (WooCommerce hooks, grouping policies,
+        // cron, retries, forced runs): the Refunded status change itself
+        // re-fires the creation hooks, and a refund can leave the grouping
+        // policy with no group at all, which would otherwise fall through to
+        // an order-wide default hold on the customer's card.
+        if ( self::is_ineligible_after_refund( $order_id, $group_key ) && ! self::manual_override_applies( $order_id, array( 'refunded' ) ) ) {
+            return true;
+        }
+
+        // ── Failed / cancelled / trashed order: never eligible ──
+        // The status change to "failed" itself re-fires these creation hooks,
+        // and the gateway may already have stored the declined card's pm_.
+        // Covers every strategy (PRO ones are reached through this method too)
+        // and the cron / forced paths.
+        // The administrator's explicit "Create hold" click (self::$manual_admin_creation) is a human
+        // decision and keeps the 3.5.4 contract: allowed on a failed or cancelled order, never on a
+        // trashed one or a checkout draft. Every automatic route stays blocked.
+        if ( class_exists( 'Securehold_Payable_Order_Guard' ) && Securehold_Payable_Order_Guard::order_is_non_payable( $order_id )
+            && ! self::manual_override_applies( $order_id, array( 'failed', 'cancelled' ) ) ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Scheduler: Skipped (order cannot be paid)', array( 'order_id' => $order_id, 'group_key' => $group_key ), 'info' );
+            }
+            return true;
+        }
+
         // ── Booking Integrations extension point ──
         // Scoped to group_key === null (the DEFAULT group) only: it never
         // affects a call that already targets a specific group (a booking's
@@ -1180,6 +1230,63 @@ class Securehold_Scheduler {
             // not delete the new holder's row on its way out.
             self::release_hold_lock( $order_id, $lock_token, $group_key );
         }
+    }
+
+    /**
+     * True (and logged) when the order, or the order line this Hold Group
+     * belongs to, is fully refunded. Existing holds are never touched here:
+     * releasing them is the quantity reconciler's job.
+     *
+     * @since 3.5.2
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return bool
+     */
+    private static function is_ineligible_after_refund( $order_id, $group_key ) {
+        if ( ! function_exists( 'wc_get_order' ) ) {
+            return false;
+        }
+        if ( ! class_exists( 'Securehold_Deposit_Computation_Service' ) && defined( 'SECUREHOLD_PLUGIN_DIR' ) ) {
+            require_once SECUREHOLD_PLUGIN_DIR . 'includes/services/class-securehold-wp-computation-service.php';
+        }
+        if ( ! class_exists( 'Securehold_Deposit_Computation_Service' )
+            || ! method_exists( 'Securehold_Deposit_Computation_Service', 'order_is_fully_refunded' ) ) {
+            return false;
+        }
+        $order = wc_get_order( $order_id );
+        if ( ! $order ) {
+            return false;
+        }
+
+        $reason = '';
+        if ( Securehold_Deposit_Computation_Service::order_is_fully_refunded( $order ) ) {
+            $reason = 'order fully refunded';
+        } elseif ( null !== $group_key ) {
+            $item_id = 0;
+            if ( preg_match( '/^wc:item:(\\d+)$/', (string) $group_key, $m ) ) {
+                $item_id = (int) $m[1];
+            } elseif ( class_exists( 'SecureHold_DB' ) ) {
+                $hold = SecureHold_DB::get_hold_for_group( $order_id, $group_key );
+                if ( $hold && ! empty( $hold->metadata ) ) {
+                    $meta = is_array( $hold->metadata ) ? $hold->metadata : json_decode( (string) $hold->metadata, true );
+                    $item_id = ( is_array( $meta ) && ! empty( $meta['order_item_id'] ) ) ? (int) $meta['order_item_id'] : 0;
+                }
+            }
+            if ( $item_id && Securehold_Deposit_Computation_Service::item_is_fully_refunded( $order, $item_id ) ) {
+                $reason = 'order item fully refunded';
+            }
+        }
+
+        if ( '' === $reason ) {
+            return false;
+        }
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Scheduler: Skipped (' . $reason . ')', array(
+                'order_id'  => $order_id,
+                'group_key' => $group_key,
+            ), 'info' );
+        }
+        return true;
     }
 
     /**
@@ -1446,6 +1553,32 @@ class Securehold_Scheduler {
     }
 
     /**
+     * Lock serialising a manual "Recreate Hold" for one Hold Group.
+     *
+     * Deliberately NOT the creation lock: the creation pipeline this action
+     * calls (create_hold_for_order()) takes that one itself, so holding it here
+     * would make the pipeline skip. This one covers the whole check-insert-
+     * create sequence; the creation lock still covers the pipeline run.
+     *
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return string|false Owner token, or false when someone else holds it.
+     */
+    public static function acquire_recreation_lock( $order_id, $group_key = null ) {
+        return self::acquire_lock( 'securehold_recreate_lock_' . (int) $order_id . '_' . substr( md5( (string) $group_key ), 0, 12 ) );
+    }
+
+    /**
+     * @param int         $order_id
+     * @param string|null $token
+     * @param string|null $group_key Must match acquire_recreation_lock().
+     * @return void
+     */
+    public static function release_recreation_lock( $order_id, $token = null, $group_key = null ) {
+        self::release_lock( 'securehold_recreate_lock_' . (int) $order_id . '_' . substr( md5( (string) $group_key ), 0, 12 ), $token );
+    }
+
+    /**
      * Acquire the lock guarding capture and release.
      *
      * Staging showed two simultaneous captures both reaching Stripe, with only
@@ -1507,6 +1640,21 @@ class Securehold_Scheduler {
             'at'         => current_time( 'mysql' ),
         ) );
         $order->save();
+    }
+
+    /**
+     * Public entry to record a hold failure raised outside this class (e.g. a
+     * free order with no payment method), in the exact shape the admin notice
+     * and its Dismiss action read.
+     *
+     * @since 3.5.2
+     * @param WC_Order $order
+     * @param string   $code
+     * @param string   $detail
+     * @return void
+     */
+    public static function record_external_hold_failure( $order, $code, $detail ) {
+        self::record_hold_failure( $order, $code, $detail );
     }
 
     /**
@@ -1756,6 +1904,40 @@ class Securehold_Scheduler {
                 return true;
             }
             // 'scheduled', 'pending_manual', 'pending', 'failed' entries are non-final — continue
+        }
+
+        // A free order with no reusable Stripe payment method: when a deposit above
+        // zero really applies it is flagged "required but not secured" (once) and
+        // nothing is created, scheduled or retried — a retry cannot conjure a card.
+        // A free order with no deposit (or a deposit that resolves to 0) is untouched.
+        if ( class_exists( 'Securehold_Payment_Method_Requirement' )
+            && Securehold_Payment_Method_Requirement::order_lacks_payment_method( $order ) ) {
+            if ( $force_execution ) {
+                // Cron / admin re-run: the flag was raised when the order was processed;
+                // a forced run never judges whether a deposit applies, and never retries.
+                if ( function_exists( 'securehold_log' ) ) {
+                    securehold_log( 'Scheduler: Skipped (free order without a Stripe payment method)', array( 'order_id' => $order_id, 'group_key' => $group_key ), 'info' );
+                }
+                return false;
+            }
+            if ( ! Securehold_Payment_Method_Requirement::order_is_settled( $order ) ) {
+                // The gateway has not finished with this order (Checkout Blocks fires
+                // status_changed draft -> pending BEFORE it runs process_payment()).
+                // Nothing to judge yet: the payment_complete / processing hook that
+                // follows the gateway's SetupIntent will come back here.
+                if ( function_exists( 'securehold_log' ) ) {
+                    securehold_log( 'Scheduler: Waiting for the gateway (free order not settled yet)', array( 'order_id' => $order_id, 'group_key' => $group_key, 'status' => $order->get_status() ), 'debug' );
+                }
+                // The same transient answer as missing_stripe_data (it IS the Stripe data not
+                // being there yet), WITHOUT the retry cron: create_hold_for_order() releases
+                // its per-request latch on this code so the hook that follows the gateway
+                // in the SAME request is not turned away. No retry is scheduled.
+                return new WP_Error( 'missing_stripe_data', 'Free order: waiting for the payment gateway to finish (no retry scheduled)' );
+            }
+            if ( Securehold_Payment_Method_Requirement::order_deposit_applies( $order ) ) {
+                Securehold_Payment_Method_Requirement::report_missing_payment_method( $order, $group_key );
+                return true;
+            }
         }
 
         $payment_method = $order->get_payment_method();

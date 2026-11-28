@@ -14,12 +14,16 @@
  *   ajaxurl                       (WP core, admin pages)
  *   secureholdAdminParams.nonces.testConfig (existing nonce for securehold_test_config)
  *
- * The script handle is "securehold-admin-tools" — matches the wp_script_is()
- * guard in admin/views/tools-page.php so the inline tab-routing block stays
- * compatible when PRO ships its own admin-tools script.
+ * The script handle is "securehold-admin-tools" and belongs to FREE. PRO ships its
+ * own script under its own handle ("securehold-pro-admin-tools"); the two never share
+ * a handle or a button id. This script owns the tab routing and the two FREE buttons
+ * above; it announces itself with window.secureholdToolsFreeLoaded so PRO does not
+ * bind the tab routing a second time.
  */
 ( function( $ ) {
     'use strict';
+
+    window.secureholdToolsFreeLoaded = true;
 
     function getNonce() {
         if ( typeof window.secureholdAdminParams !== 'undefined'
@@ -186,6 +190,9 @@
             url: getAjaxUrl(),
             type: 'POST',
             dataType: 'json',
+            // The end-to-end test answers in a few seconds. Without a limit, a request
+            // the server never answers leaves "Running diagnostics..." spinning forever.
+            timeout: 90000,
             data: {
                 action: 'securehold_test_config',
                 nonce:  getNonce()
@@ -201,8 +208,9 @@
                 return;
             }
             if ( $target && $target.length ) {
-                var msg = 'Diagnostic request failed (HTTP ' +
-                    ( jqXHR && jqXHR.status ? jqXHR.status : '?' ) + ').';
+                var msg = ( jqXHR && 'timeout' === jqXHR.statusText )
+                    ? 'The diagnostic did not answer within 90 seconds. Check the SecureHold logs; the next run removes any leftover test data.'
+                    : 'Diagnostic request failed (HTTP ' + ( jqXHR && jqXHR.status ? jqXHR.status : '?' ) + ').';
                 $target.show().html(
                     '<div class="sh-verdict sh-verdict--error">' +
                         '<span class="dashicons dashicons-dismiss"></span>' +

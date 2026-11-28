@@ -398,3 +398,121 @@ if ( ! function_exists( 'securehold_get_webhook_url' ) ) {
         return rest_url( 'securehold/v1/webhook' );
     }
 }
+
+if ( ! function_exists( 'securehold_format_utc_datetime' ) ) {
+    /**
+     * Render a UTC "Y-m-d H:i:s" column value (expires_at, scheduled_for) in the
+     * WordPress timezone.
+     *
+     * SecureHold stores TWO kinds of datetimes: created_at / authorized_at /
+     * captured_at / released_at and the log table use current_time('mysql')
+     * (already site-local, shown as-is), while expires_at and scheduled_for are
+     * gmdate() values. date_i18n() on a real timestamp prints UTC; wp_date()
+     * applies the site timezone.
+     *
+     * @since 3.5.2
+     * @param string      $utc_datetime 'Y-m-d H:i:s' in UTC.
+     * @param string|null $format       Defaults to the site date + time formats.
+     * @return string Empty when the value cannot be parsed.
+     */
+    function securehold_format_utc_datetime( $utc_datetime, $format = null ) {
+        $ts = strtotime( (string) $utc_datetime . ' UTC' );
+        if ( ! $ts ) {
+            return '';
+        }
+        if ( null === $format ) {
+            $format = get_option( 'date_format' ) . ' ' . get_option( 'time_format' );
+        }
+        return wp_date( $format, $ts );
+    }
+}
+
+if ( ! function_exists( 'securehold_scheduled_hold_state' ) ) {
+    /**
+     * Where a Scheduled hold stands relative to its WP-Cron event.
+     *
+     *   'future'  : event pending, due time ahead
+     *   'overdue' : event still pending but already due (WP-Cron has not run it yet)
+     *   'missing' : no event exists for this hold
+     *   'none'    : not a Scheduled hold (authorized, captured, released...) — no
+     *               Scheduled/Overdue state must be shown
+     *
+     * @since 3.5.2
+     * @param string   $hold_status
+     * @param int|bool $cron_timestamp wp_next_scheduled() result (false when none).
+     * @param int|null $now
+     * @return string
+     */
+    function securehold_scheduled_hold_state( $hold_status, $cron_timestamp, $now = null ) {
+        if ( 'scheduled' !== $hold_status ) {
+            return 'none';
+        }
+        if ( ! $cron_timestamp ) {
+            return 'missing';
+        }
+        $now = null === $now ? time() : (int) $now;
+        return ( (int) $cron_timestamp <= $now ) ? 'overdue' : 'future';
+    }
+}
+
+if ( ! function_exists( 'securehold_hold_amount_label' ) ) {
+    /**
+     * Payment Details label for a hold's amount: only a hold that reached
+     * Stripe holds an "Authorized Amount".
+     *
+     * @since 3.5.2
+     * @param string $hold_status
+     * @return string
+     */
+    function securehold_hold_amount_label( $hold_status ) {
+        if ( in_array( $hold_status, array( 'authorized', 'captured', 'released' ), true ) ) {
+            return __( 'Authorized Amount', 'securehold-security-deposit-holds' );
+        }
+        if ( 'scheduled' === $hold_status ) {
+            return __( 'Scheduled Amount', 'securehold-security-deposit-holds' );
+        }
+        return __( 'Hold Amount', 'securehold-security-deposit-holds' );
+    }
+}
+
+if ( ! function_exists( 'securehold_date_key_display' ) ) {
+    /**
+     * How the Applied Configuration shows "Date Meta Key" for one hold.
+     * A booking-integration Hold Group (group key bk: / bkg:) takes its date
+     * from the provider, so the configured meta key never served and must not
+     * look like it did.
+     *
+     * @since 3.5.2
+     * @param string|null $group_key
+     * @param mixed       $metadata  Hold metadata (JSON string or array).
+     * @param string      $meta_key  The stored/configured meta key.
+     * @return array{used: bool, text: string}
+     */
+    function securehold_date_key_display( $group_key, $metadata, $meta_key ) {
+        if ( is_string( $group_key ) && preg_match( '/^bkg?:([^:]+):/', $group_key, $m ) ) {
+            $decoded  = is_array( $metadata ) ? $metadata : json_decode( (string) $metadata, true );
+            $provider = ( is_array( $decoded ) && ! empty( $decoded['provider'] ) ) ? $decoded['provider'] : $m[1];
+            $name     = ucwords( str_replace( '-', ' ', $provider ) );
+            return array(
+                'used' => false,
+                /* translators: %s = integration name, e.g. Booking Activities */
+                'text' => sprintf( __( 'Not used (date provided by %s)', 'securehold-security-deposit-holds' ), $name ),
+            );
+        }
+        return array( 'used' => true, 'text' => (string) $meta_key );
+    }
+}
+
+if ( ! function_exists( 'securehold_label_has_id' ) ) {
+    /**
+     * True when a rule label already shows the rule id ("Name (#66)", "Name #66"),
+     * so the admin does not print the same "#66" a second time after it.
+     *
+     * @param string     $label
+     * @param int|string $id
+     * @return bool
+     */
+    function securehold_label_has_id( $label, $id ) {
+        return 1 === preg_match( '/#' . preg_quote( (string) $id, '/' ) . '\)?\s*$/', (string) $label );
+    }
+}

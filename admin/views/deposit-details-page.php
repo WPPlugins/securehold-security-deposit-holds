@@ -362,7 +362,7 @@ if ( $deposit->status === 'pending_manual' ) {
 if ( $deposit->status === 'scheduled' ) {
     $sched_order_obj = wc_get_order( $deposit->order_id );
     $next_run = $sched_order_obj ? $sched_order_obj->get_meta( '_securehold_deposit_next_run', true ) : '';
-    $next_run_label = ! empty( $next_run ) ? date_i18n( 'Y-m-d H:i', intval( $next_run ) ) : __( 'queued', 'securehold-security-deposit-holds' );
+    $next_run_label = ! empty( $next_run ) ? wp_date( 'Y-m-d H:i', intval( $next_run ) ) : __( 'queued', 'securehold-security-deposit-holds' );
     // Determine the real timing strategy to use the correct timeline label.
     $timeline_timing_strategy = $sched_order_obj ? $sched_order_obj->get_meta( '_securehold_timing_strategy', true ) : '';
     if ( empty( $timeline_timing_strategy ) && ! empty( $deposit->notes ) && stripos( $deposit->notes, 'Delayed strategy' ) !== false ) {
@@ -688,16 +688,32 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                     <?php
                     if ($deposit->status === 'scheduled') {
                         $detail_next_run = $order ? $order->get_meta('_securehold_deposit_next_run', true) : '';
+                        // A Hold Group has its OWN WP-Cron event (order_id + group_key). The
+                        // order-level next_run meta belongs to the default group, so it is
+                        // never read for a group row: the real pending event is.
+                        $detail_group_cron = false;
+                        if (!empty($deposit->group_key)) {
+                            $detail_next_run = '';
+                            if (class_exists('Securehold_Scheduler')) {
+                                $detail_group_cron = Securehold_Scheduler::find_scheduled_hold((int) $deposit->order_id, $deposit->group_key);
+                                $detail_next_run   = $detail_group_cron ? $detail_group_cron : '';
+                            }
+                        }
                         if (!empty($detail_next_run)) {
                             echo '<span style="color:#7C3AED;">';
                             echo '<span class="dashicons dashicons-calendar-alt" style="font-size:14px; width:14px; height:14px; vertical-align:middle; margin-right:3px;"></span>';
-                            echo esc_html(date_i18n(get_option('date_format') . ' ' . get_option('time_format'), intval($detail_next_run)));
+                            echo esc_html(wp_date(get_option('date_format') . ' ' . get_option('time_format'), intval($detail_next_run)));
                             echo '</span>';
+                            if (!empty($deposit->group_key) && 'overdue' === securehold_scheduled_hold_state($deposit->status, $detail_next_run)) {
+                                echo '<br><small style="color:#b45309;font-weight:600;">' . esc_html__('Overdue: this event is due and WP-Cron has not run it yet (WordPress runs it on the next site visit, or from a server cron).', 'securehold-security-deposit-holds') . '</small>';
+                            }
+                        } elseif (!empty($deposit->group_key)) {
+                            echo '<span style="color:#dc2626;">' . esc_html__('No WP-Cron event found for this hold', 'securehold-security-deposit-holds') . '</span>';
                         } else {
                             echo '<span style="color:#7C3AED;">' . esc_html__('Queued', 'securehold-security-deposit-holds') . '</span>';
                         }
                     } elseif (!empty($deposit->expires_at)) {
-                        echo esc_html(date_i18n(get_option('date_format') . ' ' . get_option('time_format'), strtotime($deposit->expires_at)));
+                        echo esc_html(securehold_format_utc_datetime($deposit->expires_at));
                     } else {
                         echo '—';
                     }
@@ -854,7 +870,7 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                         <td class="sh-dt-value"><?php echo esc_html($currency); ?></td>
                     </tr>
                     <tr>
-                        <td class="sh-dt-label"><?php esc_html_e('Authorized Amount', 'securehold-security-deposit-holds'); ?></td>
+                        <td class="sh-dt-label"><?php echo esc_html( securehold_hold_amount_label( $deposit->status ) ); ?></td>
                         <td class="sh-dt-value" style="font-weight:600;"><?php echo wp_kses_post( wc_price( $total, array( 'currency' => $currency ) ) ); ?></td>
                     </tr>
                     <?php if ($captured > 0): ?>
@@ -1275,7 +1291,13 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                         <?php /* ── Strategy-specific details (all from frozen snapshot) ── */ ?>
 
                         <?php if ( $dd_timing_strategy === 'scheduled' ) : ?>
-                            <?php if ( ! empty( $dd_date_field_key ) ) : ?>
+                            <?php $dd_date_key_view = securehold_date_key_display( isset( $deposit->group_key ) ? $deposit->group_key : null, isset( $deposit->metadata ) ? $deposit->metadata : null, $dd_date_field_key ); ?>
+                            <?php if ( ! $dd_date_key_view['used'] ) : ?>
+                            <tr>
+                                <td class="sh-dt-label"><?php esc_html_e('Date Meta Key', 'securehold-security-deposit-holds'); ?></td>
+                                <td class="sh-dt-value"><em style="color:var(--sh-gray-500, #6b7280);"><?php echo esc_html( $dd_date_key_view['text'] ); ?></em></td>
+                            </tr>
+                            <?php elseif ( ! empty( $dd_date_field_key ) ) : ?>
                             <tr>
                                 <td class="sh-dt-label"><?php esc_html_e('Date Meta Key', 'securehold-security-deposit-holds'); ?></td>
                                 <td class="sh-dt-value"><code class="sh-code-inline"><?php echo esc_html( $dd_date_field_key ); ?></code></td>
@@ -1350,7 +1372,7 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                             <td class="sh-dt-label"><?php esc_html_e('Rule Source', 'securehold-security-deposit-holds'); ?></td>
                             <td class="sh-dt-value">
                                 <?php echo esc_html( $dd_source_label ); ?>
-                                <?php if ( ! empty( $dd_source_id ) && '0' !== $dd_source_id ) : ?>
+                                <?php if ( ! empty( $dd_source_id ) && '0' !== $dd_source_id && ! securehold_label_has_id( $dd_source_label, $dd_source_id ) ) : ?>
                                     <span class="sh-meta-id">#<?php echo esc_html( $dd_source_id ); ?></span>
                                 <?php endif; ?>
                             </td>
@@ -1570,7 +1592,7 @@ $_sh_rule_engine_pro = securehold_feature_enabled( 'rule_engine' );
                                             echo '<span class="sh-badge sh-badge-global">' . esc_html__('Global', 'securehold-security-deposit-holds') . '</span> ';
                                         }
                                         echo esc_html( $applied_config['source_label'] );
-                                        if ( $applied_config['source_id'] > 0 ) {
+                                        if ( $applied_config['source_id'] > 0 && ! securehold_label_has_id( $applied_config['source_label'], $applied_config['source_id'] ) ) {
                                             echo ' <span class="sh-meta-id">#' . esc_html( $applied_config['source_id'] ) . '</span>';
                                         }
                                         ?>

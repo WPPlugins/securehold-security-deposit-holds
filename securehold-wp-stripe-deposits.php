@@ -3,7 +3,7 @@
  * Plugin Name:       SecureHold Security Deposit Holds with Stripe for WooCommerce
  * Plugin URI:        https://secureholdwp.com
  * Description:       Automatically create Stripe pre-authorizations (security deposits) for WooCommerce bookings without charging customers. Perfect for vacation rentals, equipment rentals, and service bookings.
- * Version:           3.5.4
+ * Version:           3.6.0
  * Author:            SecureHold WP
  * License:           GPL-2.0+
  * License URI:       http://www.gnu.org/licenses/gpl-2.0.txt
@@ -32,7 +32,7 @@ add_action( 'before_woocommerce_init', function() {
 } );
 
 // Plugin version
-define('SECUREHOLD_VERSION', '3.5.4');
+define('SECUREHOLD_VERSION', '3.6.0');
 
 /**
  * Opt-in usage telemetry endpoint. Never contacted unless an administrator
@@ -143,30 +143,28 @@ require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/interface-se
 require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-securehold-booking-integration-manager.php';
 
 /**
- * NOT loaded/registered in this release: the Booking Activities grouping
- * policy and provider adapter. This is deliberate — the Booking Activities
- * integration is still pending Yoan's review and must ship in a later
- * release, not this one. The code is kept in the repo (see
- * includes/booking-integrations/class-securehold-booking-grouping-policy.php
- * and includes/booking-integrations/providers/class-securehold-booking-activities-provider.php)
- * so re-enabling it later is a two-line change, but until then:
- *   - no 'bookacti_*' hook is ever registered by SecureHold;
- *   - Securehold_Multi_Hold::has_grouping_policy() has nothing to return,
- *     so may_create_multiple_groups() stays false on this axis regardless
- *     of the "Hold Structure" setting or PRO's own gate.
- * Since the WooCommerce Native Multi-Hold increment, PRO registers its own
- * grouping policy (Securehold_Pro_Woocommerce_Native_Grouping_Policy) as the
- * default active grouping_source() — so has_grouping_policy() can be true
- * without Booking Activities. This block staying commented out only means
- * Booking Activities specifically can never become the active source yet.
- * @since 1.4.0
+ * Booking Activities grouping policy + provider adapter.
+ *
+ * SECUREHOLD_BUILD_PROFILE: release-booking-activities
+ *
+ * Since 3.6.0 the Booking Activities integration is part of the public
+ * release: the adapter is loaded on every site, but it only acts when the
+ * Booking Activities plugin is active AND Hold Structure is set to Multiple
+ * Hold Groups with Booking Activities as the grouping source (a PRO feature).
+ * With Booking Activities absent it registers no hook of its own. Before
+ * 3.6.0 these lines were commented out and the profile was "public".
+ * tests/test-booking-activities-not-booted.php reads this marker and asserts
+ * the matching state for each profile (public, qa-booking-activities,
+ * release-booking-activities), so no build can drift silently.
+ @since 1.4.0
  */
-// require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-securehold-booking-grouping-policy.php';
-// require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/providers/class-securehold-booking-activities-provider.php';
-// add_action( 'plugins_loaded', function () {
-//     Securehold_Booking_Grouping_Policy::register();
-//     Securehold_Booking_Activities_Provider::register();
-// }, 20 );
+require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-securehold-booking-grouping-policy.php';
+require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-securehold-booking-hold-recreation.php';
+require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/providers/class-securehold-booking-activities-provider.php';
+add_action( 'plugins_loaded', function () {
+    Securehold_Booking_Grouping_Policy::register();
+    Securehold_Booking_Activities_Provider::register();
+}, 20 );
 
 /**
  * Integrations registry (Settings > Integrations page). Declaring
@@ -177,6 +175,14 @@ require_once SECUREHOLD_PLUGIN_DIR . 'includes/booking-integrations/class-secure
  */
 require_once SECUREHOLD_PLUGIN_DIR . 'includes/class-securehold-wp-integrations-registry.php';
 Securehold_Integrations_Registry::register_core_integrations();
+
+/**
+ * Quantity / refund reconciliation of item-linked Hold Groups (generic
+ * WooCommerce; never modifies an authorized PaymentIntent).
+ * @since 3.5.2
+ */
+require_once SECUREHOLD_PLUGIN_DIR . 'includes/class-securehold-wp-quantity-reconciler.php';
+Securehold_Quantity_Reconciler::register();
 
 /**
  * Load checkout handler (forces payment method saving)

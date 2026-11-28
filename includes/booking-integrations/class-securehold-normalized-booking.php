@@ -42,6 +42,9 @@ final class Securehold_Normalized_Booking {
     /** @var string  Normalized status: 'active' or 'cancelled'. Provider-specific status vocabulary is translated by the adapter, not exposed here. */
     public $status;
 
+    /** @var string  'booking' (one provider booking) or 'booking_group' (a provider's indivisible group of bookings, treated as ONE object: its start/end/status are the group's own). */
+    public $kind;
+
     /** @var array  Provider-specific extra data (e.g. booking_group_id) for diagnostics/admin display only — never read by grouping/amount/timing logic. */
     public $metadata;
 
@@ -53,8 +56,9 @@ final class Securehold_Normalized_Booking {
      * @param string|null $start_datetime
      * @param string      $status
      * @param array       $metadata
+     * @param string      $kind  'booking' (default) or 'booking_group'
      */
-    public function __construct( $provider, $booking_id, $order_id, $order_item_id, $start_datetime, $status, array $metadata = array() ) {
+    public function __construct( $provider, $booking_id, $order_id, $order_item_id, $start_datetime, $status, array $metadata = array(), $kind = 'booking' ) {
         $this->provider       = (string) $provider;
         $this->booking_id     = $booking_id;
         $this->order_id       = (int) $order_id;
@@ -62,12 +66,17 @@ final class Securehold_Normalized_Booking {
         $this->start_datetime = $start_datetime;
         $this->status         = (string) $status;
         $this->metadata       = $metadata;
+        $this->kind           = ( 'booking_group' === $kind ) ? 'booking_group' : 'booking';
     }
 
     /**
      * Stable, deterministic, collision-free group_key for this booking.
      *
-     * Format: "bk:{provider}:{booking_id}". The provider prefix rules out a
+     * Format: "bk:{provider}:{booking_id}" for a booking (unchanged since
+     * 1.4.0 — existing holds keep their key), "bkg:{provider}:{booking_id}"
+     * for a booking group (booking_id then being the group's own id; a
+     * distinct prefix so a group id can never collide with a booking id).
+     * The provider prefix rules out a
      * collision between two different providers that happen to reuse the
      * same booking_id on the same order (Phase 11: simultaneous providers).
      * Well within the 191-character varchar(191) group_key column — a
@@ -77,7 +86,17 @@ final class Securehold_Normalized_Booking {
      * @return string
      */
     public function group_key() {
-        return 'bk:' . $this->provider . ':' . $this->booking_id;
+        return self::build_group_key( $this->provider, $this->booking_id, $this->kind );
+    }
+
+    /**
+     * @param string     $provider
+     * @param int|string $id
+     * @param string     $kind 'booking' or 'booking_group'
+     * @return string
+     */
+    public static function build_group_key( $provider, $id, $kind = 'booking' ) {
+        return ( 'booking_group' === $kind ? 'bkg:' : 'bk:' ) . $provider . ':' . $id;
     }
 
     /** @return bool */

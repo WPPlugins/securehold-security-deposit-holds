@@ -871,7 +871,7 @@ jQuery(document).ready(function($) {
             deposit_amount: $('#sh-product-deposit-amount').val(),
             capture_timing: $('#sh-product-timing').val(),
             delay_days: $('#sh-product-delay-days').val(),
-            date_field_key: $('#sh-product-date-field-key').val(),
+            date_field_key: shEffectiveDateKey($('#sh-product-date-field-key').val()),
             days_before_date: $('#sh-product-days-before-date').val(),
             scheduled_days: $('#sh-product-scheduled-days').val(),
             scheduled_direction: $('#sh-product-scheduled-direction').val(),
@@ -979,12 +979,28 @@ jQuery(document).ready(function($) {
      * @param {jQuery} $directionField - the direction select element
      * @param {jQuery} $daysField     - the days number input element
      */
+    // An active integration (e.g. Booking Activities as Grouping Source) that
+    // supplies its own normalized booking date: the Date Meta Key then only
+    // matters for non-booking items, so it is never mandatory.
+    function shDateProvider() {
+        var p = (typeof secureholdAdminParams !== 'undefined') ? secureholdAdminParams.dateProvider : null;
+        return (p && p.active) ? p : null;
+    }
+
+    // Server-side rule forms still expect a non-empty key; when a provider
+    // supplies the date, an empty field falls back to the global key (the
+    // same value an empty rule would inherit anyway).
+    function shEffectiveDateKey(val) {
+        var p = shDateProvider();
+        return (p && $.trim(val || '') === '') ? p.fallbackKey : val;
+    }
+
     function shValidateScheduledFields(dateMetaKeyVal, directionVal, daysVal, $dateField, $directionField, $daysField) {
         var valid = true;
         var i18n = (typeof secureholdAdminParams !== 'undefined' && secureholdAdminParams.i18n) ? secureholdAdminParams.i18n : {};
 
-        // 1. Date Meta Key obligatoire
-        if (!dateMetaKeyVal || $.trim(dateMetaKeyVal) === '') {
+        // 1. Date Meta Key obligatoire (sauf si une intégration fournit déjà la date)
+        if (!shDateProvider() && (!dateMetaKeyVal || $.trim(dateMetaKeyVal) === '')) {
             shMarkFieldError($dateField, i18n.validationDateKeyRequired || 'Date Meta Key is required when using the Scheduled strategy.');
             if (valid) $dateField.focus();
             valid = false;
@@ -1027,6 +1043,10 @@ jQuery(document).ready(function($) {
 
         var $scheduledSection = $('#setting-scheduled');
         shClearValidationErrors($scheduledSection);
+
+        if (shDateProvider() && $.trim($('#securehold_date_field_key').val() || '') === '') {
+            $('#securehold_date_field_key').val(shDateProvider().fallbackKey);
+        }
 
         var valid = shValidateScheduledFields(
             $('#securehold_date_field_key').val(),
@@ -1202,6 +1222,43 @@ jQuery(document).ready(function($) {
                     location.reload();
                 } else {
                     alert(r.data.message || 'Cancel failed.');
+                    $btn.prop('disabled', false).html(originalText);
+                }
+            },
+            error: function() {
+                alert(i18n.connectionError || 'Connection error');
+                $btn.prop('disabled', false).html(originalText);
+            }
+        });
+    });
+
+    // Recreate Hold — manual, one Hold Group; the server re-checks everything.
+    $(document).on('click', '.sh-btn-recreate-hold', function(e) {
+        e.preventDefault();
+        var $btn = $(this);
+        var i18n = (typeof secureholdAdminParams !== 'undefined' && secureholdAdminParams.i18n) ? secureholdAdminParams.i18n : {};
+        var confirmMsg = i18n.confirmRecreateHold || 'Create a new security deposit hold now for this booking? A new authorization will be placed on the customer\'s card. The previous hold stays in the history.';
+
+        if (!confirm(confirmMsg)) {
+            return;
+        }
+
+        var originalText = $btn.html();
+        $btn.prop('disabled', true).html('<span class="dashicons dashicons-update" style="animation:spin 1s infinite linear; vertical-align:middle;"></span>');
+
+        $.ajax({
+            url: secureholdAdminParams.ajaxurl,
+            type: 'POST',
+            data: {
+                action: 'securehold_recreate_hold',
+                nonce: secureholdAdminParams.nonces.recreateHold,
+                deposit_id: $btn.data('id')
+            },
+            success: function(r) {
+                if (r.success) {
+                    location.reload();
+                } else {
+                    alert((r.data && r.data.message) || 'Re-creation failed.');
                     $btn.prop('disabled', false).html(originalText);
                 }
             },
@@ -1918,7 +1975,7 @@ jQuery(document).ready(function($) {
                 deposit_amount: $('#sh-category-deposit-amount').val(),
                 capture_timing: $('#sh-category-timing').val(),
                 delay_days: $('#sh-category-delay-days').val(),
-                date_field_key: $('#sh-category-date-field-key').val(),
+                date_field_key: shEffectiveDateKey($('#sh-category-date-field-key').val()),
                 scheduled_days: $('#sh-category-scheduled-days').val(),
                 scheduled_direction: $('#sh-category-scheduled-direction').val(),
                 trigger_status: $('#sh-category-trigger-status').val()
@@ -2047,6 +2104,80 @@ jQuery(document).ready(function($) {
             } else if (!e.shiftKey && document.activeElement === $last[0]) {
                 e.preventDefault();
                 $first.focus();
+            }
+        });
+    })();
+
+    // ============================================
+    // 7a. DATE META KEY — optional when an integration provides the date
+    //     (localised by SecureHold_Admin as secureholdAdminParams.dateProvider).
+    // ============================================
+    (function() {
+        var provider = shDateProvider();
+        if (!provider) return;
+        $('#securehold_date_field_key, #sh-product-date-field-key, #sh-category-date-field-key').each(function() {
+            var $field = $(this).closest('.sh-input-field');
+            if (!$field.length) return;
+            var $label = $field.children('label.sh-label-modern').first();
+            if ($label.length) {
+                $('<span class="sh-date-provider-optional"></span>')
+                    .text(' ' + provider.optionalLabel)
+                    .appendTo($label);
+            }
+            // Stated right under the label, before the input, so it is read
+            // before anyone looks for a value to enter. The field stays
+            // editable: it still drives every product the integration does not
+            // supply a date for.
+            var $note = $('<p class="description sh-date-provider-note"></p>')
+                .css({ margin: '0 0 8px', padding: '8px 10px', background: '#eef2ff', borderLeft: '3px solid #6366f1', borderRadius: '4px', color: '#1f2937' })
+                .text(provider.note);
+            if ($label.length) {
+                $note.insertAfter($label);
+            } else {
+                $note.prependTo($field);
+            }
+            var $input = $(this);
+            if ($.trim($input.val() || '') === '' && provider.placeholder) {
+                $input.attr('placeholder', provider.placeholder);
+            }
+        });
+    })();
+
+    // ============================================
+    // 7b. CARD-STYLE OPTION SELECTOR
+    //     Rule Conflict Strategy, Aggregation Mode, Engine Version, Hold
+    //     Structure and the Integrations > Grouping Source cards. Kept OUT of
+    //     the simulator block below: that block returns early when the
+    //     simulator panel is absent (e.g. on the Integrations tab), which used
+    //     to leave those cards unclickable with no JS error.
+    // ============================================
+    (function() {
+        // Card-style option selector — PRO Rule Conflict Strategy & Aggregation Mode.
+        var shCardHelpMap = {
+            'sh-resolution-policy': {
+                'priority_chain':       '#sh-policy-help-priority-chain',
+                'highest_deposit_wins': '#sh-policy-help-highest-deposit-wins'
+            },
+            'sh-aggregation-mode': {
+                'per_order':           '#sh-agg-help-per-order',
+                'per_item_aggregated': '#sh-agg-help-per-item'
+            },
+            'sh-engine-version': {
+                'v2':     '#sh-engine-help-v2',
+                'legacy': '#sh-engine-help-legacy'
+            }
+        };
+        $(document).on('click', '.sh-rule-option--selectable', function() {
+            var $card = $(this);
+            var group = $card.data('group');
+            var value = $card.data('value');
+            $('[data-group="' + group + '"]').removeClass('sh-rule-option--active');
+            $card.addClass('sh-rule-option--active');
+            $('#' + group).val(value).trigger('change');
+            if (shCardHelpMap[group]) {
+                $.each(shCardHelpMap[group], function(v, selector) {
+                    $(selector).toggleClass('sh-policy-help--hidden', v !== value);
+                });
             }
         });
     })();
@@ -2290,6 +2421,11 @@ jQuery(document).ready(function($) {
             if ($agg.length)    draft.global.aggregation_mode  = $agg.val();
             if ($engine.length) draft.global.engine_version    = $engine.val();
 
+            // Quantity handling is a card selector backed by a hidden input; the
+            // preview must read the unsaved choice like every other setting.
+            var $qtyHandling = $('#sh-quantity-handling');
+            if ($qtyHandling.length) draft.global.quantity_handling = $qtyHandling.val();
+
             var $timing = $('input[name="securehold_capture_timing"]:checked');
             if ($timing.length) draft.global.capture_timing = $timing.val();
 
@@ -2372,37 +2508,8 @@ jQuery(document).ready(function($) {
             simDebounceTimer = setTimeout(runCartSimulation, 400);
         }
 
-        // Card-style option selector — PRO Rule Conflict Strategy & Aggregation Mode.
-        var shCardHelpMap = {
-            'sh-resolution-policy': {
-                'priority_chain':       '#sh-policy-help-priority-chain',
-                'highest_deposit_wins': '#sh-policy-help-highest-deposit-wins'
-            },
-            'sh-aggregation-mode': {
-                'per_order':           '#sh-agg-help-per-order',
-                'per_item_aggregated': '#sh-agg-help-per-item'
-            },
-            'sh-engine-version': {
-                'v2':     '#sh-engine-help-v2',
-                'legacy': '#sh-engine-help-legacy'
-            }
-        };
-        $(document).on('click', '.sh-rule-option--selectable', function() {
-            var $card = $(this);
-            var group = $card.data('group');
-            var value = $card.data('value');
-            $('[data-group="' + group + '"]').removeClass('sh-rule-option--active');
-            $card.addClass('sh-rule-option--active');
-            $('#' + group).val(value).trigger('change');
-            if (shCardHelpMap[group]) {
-                $.each(shCardHelpMap[group], function(v, selector) {
-                    $(selector).toggleClass('sh-policy-help--hidden', v !== value);
-                });
-            }
-        });
-
         // Global Configuration fields.
-        $('#sh-resolution-policy, #sh-aggregation-mode, #sh-engine-version').on('change', triggerLiveSimulation);
+        $('#sh-resolution-policy, #sh-aggregation-mode, #sh-engine-version, #sh-quantity-handling').on('change', triggerLiveSimulation);
         $('input[name="securehold_capture_timing"]').on('change', triggerLiveSimulation);
         $('input[name="securehold_default_hold_amount"], input[name="securehold_delay_days"]')
             .on('input change', triggerLiveSimulation);

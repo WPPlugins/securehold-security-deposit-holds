@@ -17,17 +17,43 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 class Securehold_Webhook_Configurator
 {
+    /** Metadata marker identifying an endpoint created by this plugin. */
+    const ENDPOINT_MARKER_KEY = 'securehold';
+    /** Metadata marker value. */
+    const ENDPOINT_MARKER_VALUE = 'webhook-v1';
+    /** Description used by every SecureHold endpoint, legacy ones included. */
+    const ENDPOINT_DESCRIPTION = 'SecureHold WP Security Deposits';
     /**
-     * Create or update the plugin's webhook endpoint in Stripe.
+     * Create or repair the plugin's webhook endpoint in Stripe, idempotently.
      *
-     * Three-step strategy: (1) update the stored endpoint if still valid in Stripe,
-     * (2) find and update an existing endpoint that already uses our URL,
-     * (3) create a new endpoint as a last resort.
+     * Stripe returns an endpoint's signing secret only at creation. After a
+     * reset the endpoint can still exist at Stripe while the local id and secret
+     * are gone, so it can no longer be reused. The decision table:
+     *
+     * - no identified endpoint                       -> create, return id + secret;
+     * - identified id == stored id, secret present   -> update in place (events,
+     *   enabled, metadata), keep the secret;
+     * - identified endpoint, local id/secret missing -> create the new endpoint
+     *   FIRST, then delete the old one; if creation fails nothing is deleted;
+     * - several identified, stored id among them     -> keep the stored one,
+     *   delete nothing else;
+     * - several identified, no stored id             -> delete nothing, return
+     *   repair_required (reason 'multiple_endpoints_repair_required').
+     *
+     * An endpoint is "identified" only when its URL is exactly the SecureHold
+     * webhook URL, its livemode matches the current mode, it is not a Connect
+     * endpoint, and it carries the SecureHold marker (metadata securehold =
+     * webhook-v1) or the legacy description. Other endpoints are never touched.
+     *
+     * The method writes no option: the caller stores 'endpoint_id' and 'secret'
+     * from a success result.
      *
      * @since 1.0.0
      *
-     * @return array|WP_Error  Array with keys 'success', 'endpoint_id', 'secret', 'url', 'reused'
-     *                         on success, or WP_Error on failure.
+     * @return array|WP_Error  Array with 'success', 'endpoint_id', 'secret', 'url', 'reused'
+     *                         (plus 'repair_required'/'reason' when success is false, and
+     *                         optionally 'replaced_endpoint_id', 'cleanup_warning',
+     *                         'duplicate_endpoint_ids'), or WP_Error on failure.
      */
     public function auto_configure()
     {
@@ -35,79 +61,216 @@ class Securehold_Webhook_Configurator
         if (empty($keys['secret'])) {
             return new \WP_Error('no_api_key', __('Stripe API key not configured.', 'securehold-security-deposit-holds'));
         }
+        // A key of one mode used while the plugin is set to the other would list
+        // and create endpoints in a context the merchant did not choose.
+        $is_live = get_option('securehold_stripe_mode', 'test') === 'live';
+        $key_live = $this->key_is_live($keys['secret']);
+        if ($key_live !== null && $key_live !== $is_live) {
+            return new \WP_Error('key_mode_mismatch', __('The Stripe API key does not match the selected mode (test/live). Check your Stripe keys before configuring the webhook.', 'securehold-security-deposit-holds'));
+        }
+        $ready = $this->prepare_stripe();
+        if (is_wp_error($ready)) {
+            return $ready;
+        }
+        $webhook_url = \securehold_get_webhook_url();
+        $enabled_events = ['payment_intent.amount_capturable_updated', 'payment_intent.succeeded', 'payment_intent.canceled', 'payment_intent.payment_failed'];
+        $metadata = array(self::ENDPOINT_MARKER_KEY => self::ENDPOINT_MARKER_VALUE);
+        try {
+            $stored_endpoint_id = (string) get_option('securehold_webhook_endpoint_id', '');
+            $stored_secret = (string) get_option('securehold_webhook_secret', '');
+            $identified = array();
+            foreach ($this->stripe_list_endpoints() as $candidate) {
+                if ($this->is_securehold_endpoint($candidate, $webhook_url, $is_live)) {
+                    $identified[] = $candidate;
+                }
+            }
+            $stored_match = null;
+            foreach ($identified as $candidate) {
+                if ($stored_endpoint_id !== '' && $candidate['id'] === $stored_endpoint_id) {
+                    $stored_match = $candidate;
+                    break;
+                }
+            }
+            // Reuse: the stored endpoint is still there and its secret is held.
+            $matches_stored_endpoint = $stored_match !== null;
+            if ($matches_stored_endpoint && $stored_secret !== '') {
+                $updated = $this->stripe_update($stored_match['id'], array('enabled_events' => $enabled_events, 'description' => self::ENDPOINT_DESCRIPTION, 'disabled' => \false, 'metadata' => $metadata));
+                $result = array('success' => \true, 'endpoint_id' => $updated['id'], 'secret' => $stored_secret, 'url' => $webhook_url, 'reused' => \true);
+                $duplicates = array();
+                foreach ($identified as $candidate) {
+                    if ($candidate['id'] !== $stored_match['id']) {
+                        $duplicates[] = $candidate['id'];
+                    }
+                }
+                if ($duplicates) {
+                    // Reported, never deleted automatically.
+                    $result['duplicate_endpoint_ids'] = $duplicates;
+                }
+                return $result;
+            }
+            // Several candidates and none is ours by id: which one to keep is a
+            // merchant decision, so nothing is created or deleted.
+            if (\count($identified) > 1 && $stored_match === null) {
+                return array('success' => \false, 'endpoint_id' => '', 'secret' => '', 'url' => $webhook_url, 'reused' => \false, 'repair_required' => \true, 'reason' => 'multiple_endpoints_repair_required', 'duplicate_endpoint_ids' => \array_column($identified, 'id'));
+            }
+            // Create a new endpoint (no identified one, or its secret is lost).
+            // Creation comes first: if it fails, the old endpoint is untouched.
+            $created = $this->stripe_create(array('url' => $webhook_url, 'enabled_events' => $enabled_events, 'description' => self::ENDPOINT_DESCRIPTION, 'metadata' => $metadata));
+            if (empty($created['id']) || empty($created['secret'])) {
+                return new \WP_Error('webhook_create_incomplete', __('Stripe did not return the new webhook endpoint or its signing secret.', 'securehold-security-deposit-holds'));
+            }
+            $result = array('success' => \true, 'endpoint_id' => $created['id'], 'secret' => $created['secret'], 'url' => $webhook_url, 'reused' => \false);
+            // The new endpoint now stands in for the one whose secret is lost.
+            // Only an identified endpoint is ever deleted: the stored one if it
+            // is among several, or the single identified one.
+            $to_replace = $stored_match !== null ? $stored_match : (\count($identified) === 1 ? $identified[0] : null);
+            if ($to_replace !== null) {
+                $result['reused'] = \true;
+                $result['replaced_endpoint_id'] = $to_replace['id'];
+                try {
+                    $this->stripe_delete($to_replace['id']);
+                } catch (\Exception $e) {
+                    // The new endpoint works; a leftover is reported, not fatal.
+                    $result['cleanup_warning'] = $e->getMessage();
+                }
+            }
+            return $result;
+        } catch (\SecureHoldWP\Vendor\Stripe\Exception\PermissionException $e) {
+            return new \WP_Error('stripe_permission', $e->getMessage());
+        } catch (\SecureHoldWP\Vendor\Stripe\Exception\ApiErrorException $e) {
+            return new \WP_Error('stripe_error', $e->getMessage());
+        } catch (\Exception $e) {
+            return new \WP_Error('unknown_error', $e->getMessage());
+        }
+    }
+    /**
+     * Whether a Stripe endpoint (array form) is a SecureHold endpoint.
+     *
+     * Strict on purpose: exact URL, same livemode, not a Connect endpoint, and
+     * the SecureHold marker or the legacy description. Domain or event set alone
+     * never qualifies, so a WooCommerce Stripe or Stripe CLI endpoint is safe.
+     *
+     * @param array  $endpoint Normalised endpoint.
+     * @param string $url      Expected webhook URL.
+     * @param bool   $is_live  Current mode.
+     * @return bool
+     */
+    protected function is_securehold_endpoint($endpoint, $url, $is_live)
+    {
+        if (empty($endpoint['id']) || !isset($endpoint['url']) || $endpoint['url'] !== $url) {
+            return \false;
+        }
+        if (!isset($endpoint['livemode']) || (bool) $endpoint['livemode'] !== (bool) $is_live) {
+            return \false;
+        }
+        if (!empty($endpoint['application'])) {
+            return \false;
+        }
+        $meta = isset($endpoint['metadata']) && \is_array($endpoint['metadata']) ? $endpoint['metadata'] : array();
+        if (isset($meta[self::ENDPOINT_MARKER_KEY]) && $meta[self::ENDPOINT_MARKER_KEY] === self::ENDPOINT_MARKER_VALUE) {
+            return \true;
+        }
+        return isset($endpoint['description']) && $endpoint['description'] === self::ENDPOINT_DESCRIPTION;
+    }
+    /**
+     * Mode of a secret key from its prefix, or null when unknown.
+     *
+     * @param string $key Secret or restricted key.
+     * @return bool|null True for live, false for test.
+     */
+    protected function key_is_live($key)
+    {
+        if (\preg_match('/^(sk|rk)_live_/', (string) $key)) {
+            return \true;
+        }
+        if (\preg_match('/^(sk|rk)_test_/', (string) $key)) {
+            return \false;
+        }
+        return null;
+    }
+    /**
+     * Check the SDK is usable and the API key is set. Seam for tests.
+     *
+     * @return true|WP_Error
+     */
+    protected function prepare_stripe()
+    {
         // Guard: if the bundled CA certificate is missing, cURL will fail with errno 77
         // (empty CURLOPT_CAINFO). Return a clear, actionable error before making any API call.
         if (!\file_exists(\SECUREHOLD_PLUGIN_DIR . 'vendor/stripe/stripe-php/data/ca-certificates.crt')) {
             return new \WP_Error('stripe_ssl_missing', __('The Stripe SSL certificate bundle is missing. Please reinstall the plugin from your account dashboard.', 'securehold-security-deposit-holds'));
         }
         Securehold_Stripe::init_stripe();
-        $webhook_url = rest_url('securehold/v1/webhook');
-        $enabled_events = ['payment_intent.amount_capturable_updated', 'payment_intent.succeeded', 'payment_intent.canceled', 'payment_intent.payment_failed'];
-        $description = 'SecureHold WP Security Deposits';
-        try {
-            $stored_endpoint_id = get_option('securehold_webhook_endpoint_id', '');
-            $stored_secret = get_option('securehold_webhook_secret', '');
-            // Three-step fallback strategy — rationale:
-            // 1) Update via stored ID first: avoids creating orphan endpoints when the site is
-            //    redeployed or the webhook URL changes. Stripe returns an error if the stored ID
-            //    no longer exists; caught below so execution falls through to step 2.
-            // 2) Search by URL: recovers gracefully when the DB record was lost (e.g. option deleted,
-            //    site migrated) without creating a duplicate endpoint on the Stripe account.
-            // 3) Create new: only as a last resort when no prior registration can be located at all.
-            // 1) If we already know the endpoint id, update it instead of creating a new one
-            if (!empty($stored_endpoint_id)) {
-                try {
-                    $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::retrieve($stored_endpoint_id);
-                    $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::update($endpoint->id, ['url' => $webhook_url, 'enabled_events' => $enabled_events, 'description' => $description]);
-                    return array(
-                        'success' => \true,
-                        'endpoint_id' => $endpoint->id,
-                        // Stripe does not return secret again, so we reuse stored one if available
-                        'secret' => !empty($stored_secret) ? $stored_secret : '',
-                        'url' => $webhook_url,
-                        'reused' => \true,
-                    );
-                } catch (\Exception $e) {
-                    // Stored id is invalid or deleted in Stripe, continue to search by URL
-                }
+        return \true;
+    }
+    /**
+     * List every webhook endpoint, following pagination. Seam for tests.
+     *
+     * @return array[] Endpoints as arrays. Throws a Stripe exception on failure.
+     */
+    protected function stripe_list_endpoints()
+    {
+        $all = array();
+        $params = array('limit' => 100);
+        do {
+            $page = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::all($params);
+            $last = null;
+            foreach ($page->data as $endpoint) {
+                $row = \method_exists($endpoint, 'toArray') ? $endpoint->toArray() : (array) $endpoint;
+                $all[] = $row;
+                $last = isset($row['id']) ? $row['id'] : null;
             }
-            // 2) Search Stripe for an existing endpoint that already uses our URL
-            $existing = null;
-            $webhooks = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::all(['limit' => 100]);
-            foreach ($webhooks->data as $wh) {
-                if (!empty($wh->url) && $wh->url === $webhook_url) {
-                    $existing = $wh;
-                    break;
-                }
+            $more = !empty($page->has_more) && $last !== null;
+            if ($more) {
+                $params['starting_after'] = $last;
             }
-            if (!empty($existing)) {
-                $updated = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::update($existing->id, ['enabled_events' => $enabled_events, 'description' => $description]);
-                // Stripe returns a signing secret only when an endpoint is
-                // created — never on retrieve, list or update. An endpoint found
-                // here can be re-pointed at the right events, but its secret
-                // cannot be read back.
-                //
-                // Reaching this branch means the stored endpoint id did not
-                // resolve, which is exactly what happens once the credentials
-                // move to another Stripe account, environment or sandbox. Any
-                // secret still stored locally belongs to the previous context
-                // and will fail every signature check. Returning it alongside
-                // success produced a webhook that looked configured and verified
-                // nothing.
-                $matches_stored_endpoint = !empty($stored_endpoint_id) && $stored_endpoint_id === $updated->id;
-                if (!empty($stored_secret) && $matches_stored_endpoint) {
-                    return array('success' => \true, 'endpoint_id' => $updated->id, 'secret' => $stored_secret, 'url' => $webhook_url, 'reused' => \true);
-                }
-                return array('success' => \false, 'endpoint_id' => $updated->id, 'secret' => '', 'url' => $webhook_url, 'reused' => \true, 'repair_required' => \true, 'reason' => 'signing_secret_unavailable');
-            }
-            // 3) No existing endpoint found, create a new one
-            $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::create(['url' => $webhook_url, 'enabled_events' => $enabled_events, 'description' => $description]);
-            return array('success' => \true, 'endpoint_id' => $endpoint->id, 'secret' => $endpoint->secret, 'url' => $webhook_url, 'reused' => \false);
-        } catch (\SecureHoldWP\Vendor\Stripe\Exception\ApiErrorException $e) {
-            return new \WP_Error('stripe_error', $e->getMessage());
-        } catch (\Exception $e) {
-            return new \WP_Error('unknown_error', $e->getMessage());
-        }
+        } while ($more);
+        return $all;
+    }
+    /**
+     * Create an endpoint. Seam for tests.
+     *
+     * @param array $params Stripe parameters.
+     * @return array Endpoint as an array, including 'secret'.
+     */
+    protected function stripe_create($params)
+    {
+        $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::create($params);
+        return \method_exists($endpoint, 'toArray') ? $endpoint->toArray() : (array) $endpoint;
+    }
+    /**
+     * Update an endpoint. Seam for tests.
+     *
+     * @param string $id     Endpoint id.
+     * @param array  $params Stripe parameters.
+     * @return array
+     */
+    protected function stripe_update($id, $params)
+    {
+        $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::update($id, $params);
+        return \method_exists($endpoint, 'toArray') ? $endpoint->toArray() : (array) $endpoint;
+    }
+    /**
+     * Delete an endpoint. Seam for tests.
+     *
+     * @param string $id Endpoint id.
+     * @return void
+     */
+    protected function stripe_delete($id)
+    {
+        $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::retrieve($id);
+        $endpoint->delete();
+    }
+    /**
+     * Retrieve an endpoint. Seam for tests.
+     *
+     * @param string $id Endpoint id.
+     * @return array
+     */
+    protected function stripe_retrieve($id)
+    {
+        $endpoint = \SecureHoldWP\Vendor\Stripe\WebhookEndpoint::retrieve($id);
+        return \method_exists($endpoint, 'toArray') ? $endpoint->toArray() : (array) $endpoint;
     }
     /**
      * Verify that the stored webhook secret is usable by generating a test signature.
@@ -410,9 +573,10 @@ class Securehold_Webhook_Configurator
         if (!\class_exists('SecureHoldWP\Vendor\Securehold_Stripe') || !Securehold_Stripe::init_stripe()) {
             return \false;
         }
+        $is_live = get_option('securehold_stripe_mode', 'test') === 'live';
         try {
-            foreach (\SecureHoldWP\Vendor\Stripe\WebhookEndpoint::all(['limit' => 100])->data as $endpoint) {
-                if (!empty($endpoint->url) && $endpoint->url === $url) {
+            foreach ($this->stripe_list_endpoints() as $endpoint) {
+                if ($this->is_securehold_endpoint($endpoint, $url, $is_live)) {
                     return \true;
                 }
             }

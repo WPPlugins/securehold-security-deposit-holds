@@ -483,13 +483,13 @@ $has_active_filters = ( '' !== $search || '' !== $filter_status || '' !== $filte
                                         if ( ! empty( $next_run ) ) {
                                             echo '<span class="sh-deposits-scheduled-date" title="' . esc_attr__( 'Scheduled execution date', 'securehold-security-deposit-holds' ) . '">';
                                             echo '<span class="dashicons dashicons-calendar-alt sh-deposits-cal-icon"></span>';
-                                            echo esc_html( date_i18n( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), intval( $next_run ) ) );
+                                            echo esc_html( wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), intval( $next_run ) ) );
                                             echo '</span>';
                                         } else {
                                             echo '<span class="sh-deposits-scheduled-date">' . esc_html__( 'Queued', 'securehold-security-deposit-holds' ) . '</span>';
                                         }
                                     } elseif ( ! empty( $deposit->expires_at ) ) {
-                                        echo esc_html( date_i18n( get_option( 'date_format' ), strtotime( $deposit->expires_at ) ) );
+                                        echo esc_html( securehold_format_utc_datetime( $deposit->expires_at, get_option( 'date_format' ) ) );
                                     } else {
                                         echo '<span class="sh-deposits-no-date">&mdash;</span>';
                                     }

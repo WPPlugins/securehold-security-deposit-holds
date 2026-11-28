@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.5.4
+Stable tag: 3.6.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -68,7 +68,7 @@ SecureHold never charges anything at checkout. If you're looking for a plugin th
 
 * Settings > Integrations shows what SecureHold works with and the status of each integration
 * Optional Booking and Rental Manager (MagePeople) bridge: reuse a rent item's fixed security deposit amount (opt-in, fixed amounts only)
-* Booking Activities: coming soon, not available yet
+* Booking Activities: available with SecureHold PRO (Hold Structure set to Multiple Hold Groups, one deposit per booking)
 
 **Automation**
 
@@ -158,7 +158,7 @@ Yes, it's required. SecureHold builds on top of it to add holds. It doesn't repl
 
 = Does this work with WooCommerce Bookings or other booking plugins? =
 
-SecureHold works at the order level, so it fits most WooCommerce order flows, including bookings. We haven't tested every third-party booking plugin individually (a bridge for Booking and Rental Manager by MagePeople is included; Booking Activities is coming soon), so test your specific setup in Stripe test mode first.
+SecureHold works at the order level, so it fits most WooCommerce order flows, including bookings. We haven't tested every third-party booking plugin individually (a bridge for Booking and Rental Manager by MagePeople is included; Booking Activities is supported with SecureHold PRO), so test your specific setup in Stripe test mode first.
 
 = Is it compatible with High-Performance Order Storage (HPOS)? =
 
@@ -244,6 +244,25 @@ This plugin can optionally send minimal pseudonymous usage data to secureholdwp.
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.6.0 =
+
+Pairs with SecureHold PRO 1.2.0. Includes everything in 3.5.4.
+
+* Added: Booking Activities integration. With SecureHold PRO, Hold Structure set to Multiple Hold Groups and Booking Activities as the grouping source, each booking (or booking group) gets its own Hold Group. Settings > Integrations now shows Booking Activities as Available instead of Coming soon. Without Booking Activities, or without PRO's Multiple Hold Groups, nothing changes.
+* Added: cancelling one Booking Activities booking releases only that booking's own deposit. A deposit that is already captured only gets an order note. Re-activating a booking never creates a new deposit by itself; the Recreate Hold button on the deposit does, on request.
+* Added: quantity handling (Settings > Deposit Rules): multiply the deposit by the ordered quantity (default) or apply it once per order item. The checkout preview, the amount and the PaymentIntent use the same figure. Authorized holds are never modified.
+* Added: refunds. A fully refunded order, or a fully refunded order line in Multi-Hold, no longer gets a new automatic deposit, and its pending deposit is released or cancelled once. Deleting a refund does not recreate it.
+* Added: optional setting "Card collection for free orders" (Deposit Rules, off by default). When on and a deposit above zero applies, the checkout of a free order (free product, 100% coupon) shows the Stripe gateway only, which saves a card without charging it, and SecureHold then creates the deposit. Off: checkout untouched, and a free order without a reusable card is flagged "required but not secured" once and gets no deposit.
+* Added: with WooCommerce Stripe Gateway Optimized Checkout, a free cart that carries a deposit now completes: SecureHold bypasses Optimized Checkout for that one request only. The setting stored in WooCommerce is never changed.
+* Added: when uninstalling with "Delete all SecureHold data", every Authorized deposit gets a WooCommerce order note with its PaymentIntent, because an uninstall cannot release anything at Stripe. The Danger Zone setting now says so and shows how many deposits are Authorized.
+* Fixed: uninstalling with "Delete all SecureHold data" left every pending Scheduled, Delayed and By Status event in WP-Cron, because the cleanup only matched events without arguments. After a reinstall such an event could create a deposit for an old order. Events of this plugin are now removed whatever their arguments. Events already left by an earlier uninstall must be removed separately.
+* Fixed: the configuration test (Setup Wizard and Tools) removes its temporary product, order and deposit on every exit path and ends with a result or a message after 90 seconds. FREE's and PRO's Tools scripts no longer fight over the same button.
+* Fixed: the webhook set-up reuses and updates the SecureHold endpoint it created instead of adding a second one. Two cases are not covered (see the Booking Activities guide): a second SecureHold endpoint at the same URL is kept without a clear warning, and an endpoint created by another tool at the same URL is never touched, so two endpoints can coexist.
+* Fixed: a free order with a saved card no longer shows "No PaymentIntent ID found".
+* Improved: Deposit Details shows times in UTC and site time and an Overdue state for a Scheduled deposit past its date; Booking Activities times are read in the Booking Activities timezone and a mismatch with the WordPress timezone is flagged on Settings > Integrations.
+* Note: the administrator's Create hold button still works on a failed, cancelled or refunded order (a deliberate decision, as in 3.5.4). It never works on an order in the trash or a checkout draft, and no automatic route creates a deposit for a non-payable order.
+* Note: a deposit already Authorized on an order that is later cancelled is not released automatically (release it from the deposit page). A failed order keeps its Scheduled deposit, which comes back into play if the order is paid again (as in 3.5.4).
 
 = 3.5.4 =
 

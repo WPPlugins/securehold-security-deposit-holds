@@ -26,6 +26,7 @@
             $.ajax({
                 url: ajaxurl,
                 type: 'POST',
+                timeout: 90000, // a stalled request must end in a visible error, not an endless spinner
                 data: {
                     action: 'securehold_test_config',
                     nonce: secureholdWizardTest.nonce
@@ -75,7 +76,7 @@
                                    .prop('disabled', false);
                         }
 
-                    }, response.steps.length * 150 + 500);
+                    }, ( ( response && response.steps ) ? response.steps.length : 0 ) * 150 + 500);
                 },
                 error: function(jqXHR, textStatus, errorThrown) {
                     $loading.hide();

@@ -210,6 +210,14 @@ if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_
         }
     }
 
+    // Save Quantity handling (how a line's quantity affects its deposit).
+    if ( isset( $_POST['securehold_quantity_handling'] ) ) {
+        $qty_handling = sanitize_text_field( wp_unslash( $_POST['securehold_quantity_handling'] ) );
+        if ( in_array( $qty_handling, array( 'multiply', 'once_per_item' ), true ) ) {
+            update_option( 'securehold_quantity_handling', $qty_handling );
+        }
+    }
+
     // Save Hold Structure (Multi-Hold engine). Selecting 'multiple_hold_groups'
     // here only lifts the admin's own opt-in — Securehold_Multi_Hold::may_create_multiple_groups()
     // still requires the feature flag AND a registered grouping policy before
@@ -317,6 +325,12 @@ if (isset($_POST['securehold_settings_nonce']) && wp_verify_nonce(sanitize_text_
             ? array_map( 'absint', (array) wp_unslash( $_POST['securehold_excluded_categories'] ) )
             : array();
         update_option( 'securehold_excluded_categories', array_filter( $excluded_categories ) );
+
+        // Card collection for zero-total orders (checkbox — opt-in, default: OFF).
+        update_option(
+            'securehold_collect_card_zero_total',
+            isset( $_POST['securehold_collect_card_zero_total'] ) ? '1' : ''
+        );
 
         // Deposit Failure Handling (checkbox — default: enabled).
         update_option(
@@ -757,6 +771,29 @@ $webhook_url = get_rest_url(null, 'securehold/v1/webhook');
                                 <p class="description" style="margin-top:0.5rem; color:#b91c1c;">
                                     <span class="dashicons dashicons-warning" style="font-size:16px; width:16px; height:16px; vertical-align:middle;"></span>
                                     <?php esc_html_e( 'When enabled, deleting this plugin from the Plugins screen permanently removes ALL SecureHold data: every security deposit hold and its history, Stripe/webhook configuration, Product/Category Rules, and every SecureHold order/product field. This cannot be undone. Off by default: uninstalling normally with this box unchecked always preserves your data.', 'securehold-security-deposit-holds' ); ?>
+                                </p>
+                                <?php
+                                // Holds still Authorized are not released by an uninstall (no Stripe call is made
+                                // there): they stay open at Stripe until they expire or are cancelled in the Dashboard.
+                                global $wpdb;
+                                $securehold_open_holds_table = $wpdb->prefix . 'securehold_holds';
+                                $securehold_open_holds_count = ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $securehold_open_holds_table ) ) === $securehold_open_holds_table )
+                                    ? (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$securehold_open_holds_table}` WHERE status = 'authorized'" ) // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+                                    : 0;
+                                ?>
+                                <p class="description" style="margin-top:0.5rem; color:#b91c1c;">
+                                    <?php esc_html_e( 'Deleting the data does not release any hold at Stripe. A hold that is still Authorized stays open on the customer\'s card until it expires or you cancel it in the Stripe Dashboard, and SecureHold no longer tracks it. Release or capture your holds before deleting the plugin.', 'securehold-security-deposit-holds' ); ?>
+                                    <?php if ( $securehold_open_holds_count > 0 ) : ?>
+                                        <strong>
+                                            <?php
+                                            echo esc_html( sprintf(
+                                                /* translators: %d: number of holds currently Authorized */
+                                                _n( '%d hold is currently Authorized.', '%d holds are currently Authorized.', $securehold_open_holds_count, 'securehold-security-deposit-holds' ),
+                                                $securehold_open_holds_count
+                                            ) );
+                                            ?>
+                                        </strong>
+                                    <?php endif; ?>
                                 </p>
                             </div>
                         </div>

@@ -289,6 +289,20 @@ class Securehold_Setup_Wizard
             add_settings_error('securehold_wizard', 'webhook_failed', $result->get_error_message(), 'error');
             return;
         }
+        // Ambiguous or failed configuration: never persist anything.
+        if (empty($result['success'])) {
+            if (!empty($result['repair_required']) && !empty($result['duplicate_endpoint_ids']) && \is_array($result['duplicate_endpoint_ids'])) {
+                $message = \sprintf(
+                    /* translators: %s: comma-separated Stripe webhook endpoint IDs */
+                    __('Several SecureHold webhook endpoints already exist in Stripe for this site (%s). Nothing was changed. Delete the extra ones in the Stripe Dashboard, or paste the signing secret (whsec_) of the one you want to keep in the Webhook Secret field, then try again.', 'securehold-security-deposit-holds'),
+                    \implode(', ', \array_map('sanitize_text_field', $result['duplicate_endpoint_ids']))
+                );
+            } else {
+                $message = __('The webhook could not be configured automatically. Nothing was changed. You can paste the signing secret (whsec_) from the Stripe Dashboard in the Webhook Secret field.', 'securehold-security-deposit-holds');
+            }
+            add_settings_error('securehold_wizard', 'webhook_repair_required', $message, 'error');
+            return;
+        }
         // Always store the Stripe webhook endpoint ID if provided
         if (!empty($result['endpoint_id'])) {
             update_option('securehold_webhook_endpoint_id', sanitize_text_field($result['endpoint_id']));
@@ -303,6 +317,9 @@ class Securehold_Setup_Wizard
                 add_settings_error('securehold_wizard', 'webhook_secret_missing', __('A webhook endpoint already exists in Stripe for this URL, but Stripe does not return the signing secret again. Please copy the signing secret (whsec_) from Stripe and paste it in the Webhook Secret field.', 'securehold-security-deposit-holds'), 'error');
                 return;
             }
+        }
+        if (!empty($result['cleanup_warning'])) {
+            add_settings_error('securehold_wizard', 'webhook_cleanup_warning', __('The new webhook is active, but an old SecureHold endpoint could not be removed from Stripe. You can delete it manually in the Stripe Dashboard.', 'securehold-security-deposit-holds'), 'warning');
         }
         // Success messaging (optional: differentiate reused vs created)
         if (!empty($result['reused'])) {
@@ -378,6 +395,12 @@ class Securehold_Setup_Wizard
         $test_customer_id = null;
         $test_payment_intent_id = null;
         $test_hold_id = null;
+        // Every resource this run creates is recorded here the moment it exists, and
+        // mirrored to a short-lived option so an interrupted run (timeout, fatal) can
+        // be recovered by the next run. The single `finally` below consumes it.
+        $cleanup = array('run_id' => \function_exists('wp_generate_uuid4') ? \wp_generate_uuid4() : \uniqid('run', \true), 'started' => \time(), 'product_id' => 0, 'order_id' => 0, 'payment_intent_id' => '', 'customer_id' => '');
+        $test_completed = \false;
+        $cleanup_steps = array();
         try {
             // Step 1: Check dependencies
             if (!\class_exists('WooCommerce') && !\defined('WC_VERSION')) {
@@ -394,10 +417,16 @@ class Securehold_Setup_Wizard
                 throw new \Exception('❌ Stripe API keys are not configured. Please go to SecureHold WP → Settings and enter your ' . \ucfirst($mode) . ' Secret Key.');
             }
             \SecureHoldWP\Vendor\Stripe\Stripe::setApiKey($secret_key);
+            // Recover leftovers of earlier interrupted runs before creating anything new.
+            // Done after the API key is set so recorded Stripe resources can be released.
+            $this->purge_stale_test_artifacts($cleanup['run_id']);
+            $this->persist_cleanup_state($cleanup);
             $results['steps'][] = array('name' => 'Stripe API', 'status' => 'success', 'message' => 'Connected to Stripe (' . $mode . ' mode)');
             // Step 3: Create Stripe customer
             $stripe_customer = \SecureHoldWP\Vendor\Stripe\Customer::create(array('email' => 'test-' . \time() . '@securehold-test.com', 'name' => 'SecureHold WP Test User', 'description' => 'SecureHold WP Setup Test', 'metadata' => array('test' => 'true', 'source' => 'setup_wizard')));
             $test_customer_id = $stripe_customer->id;
+            $cleanup['customer_id'] = $stripe_customer->id;
+            $this->persist_cleanup_state($cleanup);
             $results['steps'][] = array('name' => 'Stripe Customer', 'status' => 'success', 'message' => 'Created: ' . $stripe_customer->id);
             // Step 4: Use Stripe TEST Payment Method (CORRECTIF SÉCURITÉ)
             // Au lieu d'utiliser un numéro de carte brute, on utilise le token de test officiel
@@ -408,8 +437,16 @@ class Securehold_Setup_Wizard
             $results['steps'][] = array('name' => 'Payment Method', 'status' => 'success', 'message' => 'Test Card Attached (Secure Token)');
             // Step 5: Create WooCommerce test order
             $order = wc_create_order();
-            $product_id = $this->get_or_create_test_product();
-            $order->add_product(wc_get_product($product_id), 1);
+            // Record the order immediately, then tag it so a recovery run can prove it is ours.
+            $test_order_id = $order->get_id();
+            $cleanup['order_id'] = $test_order_id;
+            $order->update_meta_data('_securehold_wizard_run', $cleanup['run_id']);
+            $order->save();
+            $this->persist_cleanup_state($cleanup);
+            $product = $this->get_or_create_test_product($cleanup['run_id']);
+            $cleanup['product_id'] = $product->get_id();
+            $this->persist_cleanup_state($cleanup);
+            $order->add_product($product, 1);
             $order->set_billing_email('test-' . \time() . '@securehold-test.com');
             $order->set_billing_first_name('SecureHold');
             $order->set_billing_last_name('Test');
@@ -433,6 +470,8 @@ class Securehold_Setup_Wizard
                 'metadata' => array('order_id' => $test_order_id, 'securehold_test' => 'true'),
             ));
             $test_payment_intent_id = $payment_intent->id;
+            $cleanup['payment_intent_id'] = $payment_intent->id;
+            $this->persist_cleanup_state($cleanup);
             // VERIFICATION 1 : L'empreinte est-elle créée (statut requires_capture) ?
             if ($payment_intent->status === 'requires_capture') {
                 $results['steps'][] = array('name' => 'Create Hold', 'status' => 'success', 'message' => '✅ Funds successfully held (Authorized only)');
@@ -485,79 +524,57 @@ class Securehold_Setup_Wizard
             } else {
                 $results['steps'][] = array('name' => 'Webhook', 'status' => 'warning', 'message' => 'Webhook not configured (recommended for production)');
             }
-            // Step 11: Refund the payment (Cleanup)
-            if ($test_payment_intent_id) {
-                $refund = \SecureHoldWP\Vendor\Stripe\Refund::create(array('payment_intent' => $test_payment_intent_id));
-                $results['steps'][] = array('name' => 'Cleanup (Payment)', 'status' => 'success', 'message' => 'Test payment fully refunded');
-            }
-            // Step 12: Delete test customer
-            if ($test_customer_id) {
-                $stripe_customer->delete();
-                $results['steps'][] = array('name' => 'Cleanup (Customer)', 'status' => 'success', 'message' => 'Test customer deleted');
-            }
-            // Step 13: Delete test order
-            if ($test_order_id) {
-                wp_delete_post($test_order_id, \true);
-                $results['steps'][] = array('name' => 'Cleanup (Order)', 'status' => 'success', 'message' => 'Test order deleted');
-            }
-            // Final message
-            $results['steps'][] = array('name' => 'Test Complete', 'status' => 'success', 'message' => '🎉 All tests passed! SecureHold WP is ready for production.');
+            // Steps 11-13 (payment, customer, order, product cleanup) run in the
+            // `finally` block below so they also run after any failure.
+            $test_completed = \true;
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\AuthenticationException $e) {
             // Invalid API key
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Authentication', $e->getMessage(), array('api_key_prefix' => \substr(get_option('securehold_stripe_test_secret_key'), 0, 15)));
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\PermissionException $e) {
             // Insufficient permissions
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Permission', $e->getMessage());
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\RateLimitException $e) {
             // Rate limit exceeded
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Rate Limit', $e->getMessage());
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\InvalidRequestException $e) {
             // Invalid parameters
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Invalid Request', $e->getMessage(), array('test_customer_id' => $test_customer_id, 'test_order_id' => $test_order_id));
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\CardException $e) {
             // Card declined or invalid
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Card Error', $e->getMessage(), array('decline_code' => \method_exists($e, 'getDeclineCode') ? $e->getDeclineCode() : 'unknown'));
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\ApiConnectionException $e) {
             // Network connection error
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Connection', $e->getMessage());
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\SecureHoldWP\Vendor\Stripe\Exception\ApiErrorException $e) {
             // Stripe API error
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - API Error', $e->getMessage());
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\Exception $e) {
             // Generic exception
             $results['success'] = \false;
             $error_info = Securehold_Error_Handler::get_stripe_error_message($e);
             $results['steps'][] = $error_info;
             Securehold_Error_Handler::log_error('Test Configuration - Generic', $e->getMessage(), array('exception_class' => \get_class($e)));
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
         } catch (\Throwable $e) {
             // PHP 7+ fatal-style errors (Error, TypeError, ParseError, etc.) are not
             // caught by catch(Exception). Without this block they escape to a PHP error
@@ -565,49 +582,240 @@ class Securehold_Setup_Wizard
             $results['success'] = \false;
             $results['steps'][] = array('name' => 'Internal Error', 'status' => 'error', 'message' => esc_html($e->getMessage()));
             Securehold_Error_Handler::log_error('Test Configuration - Fatal', $e->getMessage(), array('exception_class' => \get_class($e)));
-            $this->cleanup_test_resources($test_payment_intent_id, $test_customer_id, $test_order_id);
+        } finally {
+            try {
+                $cleanup_steps = $this->cleanup_test_resources($cleanup);
+            } catch (\Throwable $cleanup_error) {
+                $cleanup_steps = array(array('name' => 'Cleanup', 'status' => 'warning', 'message' => 'Cleanup could not complete: ' . esc_html($cleanup_error->getMessage())));
+            }
+        }
+        $cleanup_ok = \true;
+        foreach ($cleanup_steps as $cleanup_step) {
+            $results['steps'][] = $cleanup_step;
+            if (isset($cleanup_step['status']) && 'success' !== $cleanup_step['status']) {
+                $cleanup_ok = \false;
+            }
+        }
+        if ($test_completed) {
+            $results['steps'][] = $cleanup_ok ? array('name' => 'Test Complete', 'status' => 'success', 'message' => '🎉 All tests passed! SecureHold WP is ready for production.') : array('name' => 'Test Complete', 'status' => 'warning', 'message' => 'The checks passed, but some test data could not be removed automatically (see cleanup steps above). It will be retried on the next run.');
         }
         wp_send_json($results);
     }
+    /** Option holding the in-flight run's resources, so an interrupted run is recoverable. */
+    const TEST_RUN_OPTION = 'securehold_wizard_test_run';
+    /** Marker meta set on every product created by the configuration test. */
+    const TEST_PRODUCT_META = '_securehold_test_product';
+    /** Per-run token written on the test product and order. */
+    const TEST_RUN_META = '_securehold_wizard_run';
+    const TEST_SKU_PREFIX = 'securehold-wizard-test-';
+    /** Name used by the pre-3.5.2 get-or-create product. */
+    const LEGACY_TEST_PRODUCT_NAME = 'SecureHold WP Test Product';
+    /** A recorded run older than this (seconds) is considered interrupted. */
+    const TEST_RUN_STALE_AFTER = 600;
     /**
-     * Cleanup test resources on error
+     * Mirror the cleanup state to a short-lived option (autoload off).
      */
-    private function cleanup_test_resources($payment_intent_id, $customer_id, $order_id)
+    private function persist_cleanup_state(array $cleanup)
     {
+        update_option(self::TEST_RUN_OPTION, $cleanup, \false);
+    }
+    /**
+     * Release every resource recorded in $cleanup. Each resource has its own
+     * try/catch so one failure never blocks the others. Never throws.
+     *
+     * @return array[] Result steps (status success|warning).
+     */
+    private function cleanup_test_resources(array $cleanup)
+    {
+        $steps = array();
+        $run_id = isset($cleanup['run_id']) ? (string) $cleanup['run_id'] : '';
+        $failed = \false;
+        $fail = function ($name, $what, \Throwable $e) use (&$steps, &$failed) {
+            $failed = \true;
+            $steps[] = array('name' => $name, 'status' => 'warning', 'message' => $what . ' could not be removed: ' . esc_html($e->getMessage()));
+        };
+        // 1. PaymentIntent: cancel the authorization, or refund if it was captured.
+        if (!empty($cleanup['payment_intent_id'])) {
+            try {
+                $intent = \SecureHoldWP\Vendor\Stripe\PaymentIntent::retrieve($cleanup['payment_intent_id']);
+                if ('requires_capture' === $intent->status) {
+                    $intent->cancel();
+                    $steps[] = array('name' => 'Cleanup (Payment)', 'status' => 'success', 'message' => 'Test authorization cancelled');
+                } elseif ('succeeded' === $intent->status) {
+                    \SecureHoldWP\Vendor\Stripe\Refund::create(array('payment_intent' => $cleanup['payment_intent_id']));
+                    $steps[] = array('name' => 'Cleanup (Payment)', 'status' => 'success', 'message' => 'Test payment fully refunded');
+                } else {
+                    $steps[] = array('name' => 'Cleanup (Payment)', 'status' => 'success', 'message' => 'Nothing to release (status: ' . esc_html((string) $intent->status) . ')');
+                }
+            } catch (\Throwable $e) {
+                $fail('Cleanup (Payment)', 'Test payment', $e);
+            }
+        }
+        // 2. Stripe customer.
+        if (!empty($cleanup['customer_id'])) {
+            try {
+                \SecureHoldWP\Vendor\Stripe\Customer::retrieve($cleanup['customer_id'])->delete();
+                $steps[] = array('name' => 'Cleanup (Customer)', 'status' => 'success', 'message' => 'Test customer deleted');
+            } catch (\Throwable $e) {
+                $fail('Cleanup (Customer)', 'Test customer', $e);
+            }
+        }
+        // 3. WooCommerce order: CRUD delete (HPOS-safe), only if it carries this run's token.
+        if (!empty($cleanup['order_id'])) {
+            try {
+                $order = wc_get_order($cleanup['order_id']);
+                if (!$order) {
+                    $steps[] = array('name' => 'Cleanup (Order)', 'status' => 'success', 'message' => 'Test order already removed');
+                } elseif ('' === $run_id || (string) $order->get_meta(self::TEST_RUN_META) !== $run_id) {
+                    throw new \Exception('order is not marked as belonging to this test run, left untouched');
+                } else {
+                    $order->delete(\true);
+                    $steps[] = array('name' => 'Cleanup (Order)', 'status' => 'success', 'message' => 'Test order deleted');
+                }
+            } catch (\Throwable $e) {
+                $fail('Cleanup (Order)', 'Test order', $e);
+            }
+        }
+        // 4. Test product: force delete (never trash), marker and run token re-checked first.
+        if (!empty($cleanup['product_id'])) {
+            try {
+                $product = wc_get_product($cleanup['product_id']);
+                if (!$product) {
+                    $steps[] = array('name' => 'Cleanup (Product)', 'status' => 'success', 'message' => 'Test product already removed');
+                } elseif ('yes' !== (string) $product->get_meta(self::TEST_PRODUCT_META) || '' === $run_id || (string) $product->get_meta(self::TEST_RUN_META) !== $run_id) {
+                    throw new \Exception('product is not marked as belonging to this test run, left untouched');
+                } else {
+                    $product->delete(\true);
+                    $steps[] = array('name' => 'Cleanup (Product)', 'status' => 'success', 'message' => 'Test product deleted');
+                }
+            } catch (\Throwable $e) {
+                $fail('Cleanup (Product)', 'Test product', $e);
+            }
+        }
+        // 5. Forget the recorded run only when everything was released; otherwise the
+        //    next run retries it.
+        if (!$failed) {
+            delete_option(self::TEST_RUN_OPTION);
+        }
+        return $steps;
+    }
+    /**
+     * Recover leftovers of earlier runs: an interrupted run recorded in the option,
+     * then marked test products. Failures are swallowed (best effort).
+     *
+     * @param string $active_run_id Run about to start; its products are never purged.
+     */
+    private function purge_stale_test_artifacts($active_run_id)
+    {
+        $protected_run = '';
         try {
-            if ($payment_intent_id) {
-                \SecureHoldWP\Vendor\Stripe\Refund::create(array('payment_intent' => $payment_intent_id));
+            $recorded = get_option(self::TEST_RUN_OPTION, array());
+            if (\is_array($recorded) && !empty($recorded['run_id']) && $recorded['run_id'] !== $active_run_id) {
+                $age = \time() - (int) (isset($recorded['started']) ? $recorded['started'] : 0);
+                if ($age >= self::TEST_RUN_STALE_AFTER) {
+                    // cleanup_test_resources() clears the record itself, and only when
+                    // every resource was released.
+                    $this->cleanup_test_resources($recorded);
+                } else {
+                    // Probably still running in another admin session: hands off.
+                    $protected_run = (string) $recorded['run_id'];
+                }
             }
-            if ($customer_id) {
-                \SecureHoldWP\Vendor\Stripe\Customer::retrieve($customer_id)->delete();
+        } catch (\Throwable $e) {
+            // best effort
+        }
+        try {
+            $products = wc_get_products(array('status' => array('publish', 'draft', 'pending', 'private', 'future', 'trash'), 'limit' => -1, 'return' => 'objects', 'meta_query' => array(array('key' => self::TEST_PRODUCT_META, 'value' => 'yes'))));
+        } catch (\Throwable $e) {
+            return;
+        }
+        foreach ((array) $products as $product) {
+            try {
+                $decision = $this->classify_test_product($product, $protected_run);
+                if (0 !== \strpos($decision, 'purge')) {
+                    continue;
+                }
+                // Re-fetch and double-check the marker immediately before deleting.
+                $fresh = wc_get_product($product->get_id());
+                if ($fresh && 'yes' === (string) $fresh->get_meta(self::TEST_PRODUCT_META)) {
+                    $fresh->delete(\true);
+                }
+            } catch (\Throwable $e) {
+                // best effort
             }
-            if ($order_id) {
-                wp_delete_post($order_id, \true);
-            }
-        } catch (\Exception $cleanup_error) {
-            // Ignore cleanup errors silently
         }
     }
     /**
-     * Get or create a test product for testing
+     * Decide what to do with a marked product. Returns one of:
+     *   purge_wizard_sku, purge_legacy       -> safe to force delete
+     *   keep_unmarked, keep_active_run, keep_foreign, keep_in_use -> leave alone
      */
-    private function get_or_create_test_product()
+    private function classify_test_product($product, $protected_run = '')
     {
-        // Check if test product exists
-        $args = array('post_type' => 'product', 'meta_query' => array(array('key' => '_securehold_test_product', 'value' => 'yes')), 'posts_per_page' => 1);
-        $products = get_posts($args);
-        if (!empty($products)) {
-            return $products[0]->ID;
+        if ('yes' !== (string) $product->get_meta(self::TEST_PRODUCT_META)) {
+            return 'keep_unmarked';
         }
-        // Create test product
+        if ('' !== $protected_run && (string) $product->get_meta(self::TEST_RUN_META) === $protected_run) {
+            return 'keep_active_run';
+        }
+        if (0 === \strpos((string) $product->get_sku(), self::TEST_SKU_PREFIX)) {
+            return 'purge_wizard_sku';
+        }
+        // Legacy product (pre-fix runs): exact name, marker, and never sold or ordered outside wizard orders.
+        if (self::LEGACY_TEST_PRODUCT_NAME === $product->get_name() && '' === (string) $product->get_sku() && !$this->product_used_outside_wizard_orders($product->get_id())) {
+            return 'purge_legacy';
+        }
+        return self::LEGACY_TEST_PRODUCT_NAME === $product->get_name() ? 'keep_in_use' : 'keep_foreign';
+    }
+    /**
+     * True when any order outside the wizard's own test orders contains the product.
+     * Fails closed: if the lookup cannot be trusted, the product counts as in use.
+     */
+    private function product_used_outside_wizard_orders($product_id)
+    {
+        global $wpdb;
+        if (!isset($wpdb) || !\is_object($wpdb)) {
+            return \true;
+        }
+        $order_ids = $wpdb->get_col($wpdb->prepare("SELECT DISTINCT oi.order_id FROM {$wpdb->prefix}woocommerce_order_items oi\n             INNER JOIN {$wpdb->prefix}woocommerce_order_itemmeta im ON im.order_item_id = oi.order_item_id\n             WHERE im.meta_key = '_product_id' AND im.meta_value = %d", $product_id));
+        if (!\is_array($order_ids)) {
+            return \true;
+        }
+        foreach ($order_ids as $order_id) {
+            $order = wc_get_order($order_id);
+            if (!$order) {
+                continue;
+                // orphaned item rows of a deleted order
+            }
+            $is_wizard = '' !== (string) $order->get_meta(self::TEST_RUN_META) || '@securehold-test.com' === \substr((string) $order->get_billing_email(), -20);
+            if (!$is_wizard) {
+                return \true;
+            }
+        }
+        return \false;
+    }
+    /**
+     * Create a fresh test product for this run. Marker, token and unique SKU are
+     * set before the first save() so the product is never persisted unmarked.
+     *
+     * @return WC_Product_Simple
+     */
+    private function get_or_create_test_product($run_id = '')
+    {
+        if ('' === $run_id) {
+            $run_id = \function_exists('wp_generate_uuid4') ? \wp_generate_uuid4() : \uniqid('run', \true);
+        }
         $product = new \WC_Product_Simple();
-        $product->set_name('SecureHold WP Test Product');
+        $product->set_name(self::LEGACY_TEST_PRODUCT_NAME);
+        $product->set_sku(self::TEST_SKU_PREFIX . $run_id);
         $product->set_regular_price(100);
         $product->set_virtual(\true);
         $product->set_catalog_visibility('hidden');
+        $product->set_status('private');
+        $product->update_meta_data(self::TEST_PRODUCT_META, 'yes');
+        $product->update_meta_data(self::TEST_RUN_META, $run_id);
         $product->save();
-        update_post_meta($product->get_id(), '_securehold_test_product', 'yes');
-        return $product->get_id();
+        return $product;
     }
 }
 \class_alias('SecureHoldWP\Vendor\Securehold_Setup_Wizard', 'Securehold_Setup_Wizard', \false);

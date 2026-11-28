@@ -552,7 +552,7 @@ class Securehold_Frontend_Manager {
                                 <?php if ( ! empty( $deposit->expires_at ) && 'authorized' === $deposit->status ) : ?>
                                     <small><?php
                                         /* translators: %s = formatted expiry date */
-                                        printf( esc_html__( 'Expires %s', 'securehold-security-deposit-holds' ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $deposit->expires_at ) ) ) );
+                                        printf( esc_html__( 'Expires %s', 'securehold-security-deposit-holds' ), esc_html( securehold_format_utc_datetime( $deposit->expires_at, get_option( 'date_format' ) ) ) );
                                     ?></small>
                                 <?php elseif ( ! empty( $deposit->released_at ) && 'released' === $deposit->status ) : ?>
                                     <small><?php

@@ -94,6 +94,21 @@ class Securehold_Core {
         // that scheduled fallback stays registered and unchanged.
         $this->loader->add_action('wc_gateway_stripe_process_response', $scheduler, 'maybe_fast_retry_missing_stripe_data', 10, 2);
 
+        // A deposit needs a reusable Stripe payment method even when WooCommerce
+        // has nothing to charge: ask WooCommerce to show its gateway on free carts
+        // where a deposit applies (the Stripe gateway then saves the card with a
+        // SetupIntent, no charge).
+        require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-securehold-wp-payment-method-requirement.php';
+        Securehold_Payment_Method_Requirement::register();
+
+        // A failed / cancelled order never keeps an executable deposit (priority 1, before the creation hooks).
+        require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-securehold-wp-order-state-guard.php';
+        Securehold_Payable_Order_Guard::register();
+
+        // Request-scoped bypass of Stripe Checkout Sessions for the SecureHold free-cart checkout.
+        require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-securehold-wp-checkout-sessions-bypass.php';
+        Securehold_Checkout_Sessions_Bypass::register();
+
         // Deposit Failure Gate — reacts to hold failures after the Scheduler runs.
         require_once plugin_dir_path(dirname(__FILE__)) . 'includes/class-securehold-wp-deposit-gate.php';
         new Securehold_Deposit_Gate();

@@ -90,7 +90,27 @@ class Securehold_Booking_Grouping_Policy {
             return $skip; // Declared, but not the chosen grouping source — stay inert.
         }
         self::maybe_create_hold_groups( $order_id );
-        return ! empty( self::$resolved[ (int) $order_id ] ) ? true : $skip;
+
+        if ( ! empty( self::$resolved[ (int) $order_id ] ) ) {
+            return true;
+        }
+
+        // A booking order whose bookings are ALL cancelled has no Hold Group
+        // left to create. Without this, the default (null group) path would
+        // authorize a brand-new order-wide hold on the customer's card at the
+        // very moment the last booking is cancelled (e.g. the order flips to
+        // cancelled, which re-fires the creation hooks).
+        if ( class_exists( 'Securehold_Multi_Hold' ) && Securehold_Multi_Hold::may_create_multiple_groups() && class_exists( 'Securehold_Booking_Integration_Manager' ) ) {
+            $all = Securehold_Booking_Integration_Manager::get_bookings_for_order( (int) $order_id );
+            if ( ! empty( $all ) && empty( array_filter( $all, function ( $b ) { return $b->is_active(); } ) ) ) {
+                if ( function_exists( 'securehold_log' ) ) {
+                    securehold_log( 'Booking Integrations: every booking of this order is cancelled — default hold not created', array( 'order_id' => (int) $order_id ), 'info' );
+                }
+                return true;
+            }
+        }
+
+        return $skip;
     }
 
     /**
@@ -141,7 +161,7 @@ class Securehold_Booking_Grouping_Policy {
                     'deposit_amount'          => (string) round( $group['amount'], 2 ),
                     'deposit_amount_resolved' => round( $group['amount'], 2 ),
                     'aggregation_mode'        => 'booking',
-                    'metadata'                => self::build_metadata( $group['booking'] ),
+                    'metadata'                => self::build_metadata( $group['booking'], $group['item_config'], $group['amount'] ),
                 ) );
             }
         }
@@ -167,6 +187,11 @@ class Securehold_Booking_Grouping_Policy {
         if ( ! self::is_active_source() ) {
             return; // Declared, but not the chosen grouping source — stay inert.
         }
+        // A failed / cancelled order must not get a Hold Group (the status change to
+        // "failed" re-fires this hook while the gateway's pm_ is already on the order).
+        if ( class_exists( 'Securehold_Payable_Order_Guard' ) && Securehold_Payable_Order_Guard::order_is_non_payable( $order_id ) ) {
+            return;
+        }
 
         $groups = self::ensure_resolved_groups( $order_id );
 
@@ -179,8 +204,48 @@ class Securehold_Booking_Grouping_Policy {
         }
         $scheduler = new Securehold_Scheduler();
 
+        // A free order whose checkout collected no reusable Stripe payment
+        // method can never run a hold: no placeholder, no cron, one explicit
+        // note per group (see Securehold_Payment_Method_Requirement).
+        if ( class_exists( 'Securehold_Payment_Method_Requirement' ) ) {
+            $sh_order = wc_get_order( $order_id );
+            if ( $sh_order && Securehold_Payment_Method_Requirement::order_lacks_payment_method( $sh_order ) ) {
+                if ( ! Securehold_Payment_Method_Requirement::order_is_settled( $sh_order ) ) {
+                    // Gateway not finished yet (Blocks: status_changed draft -> pending fires
+                    // before process_payment()). Judge nothing, and forget this request's
+                    // memo so the payment_complete / processing hook of the SAME request
+                    // resolves the groups again once the pm_ is on the order.
+                    unset( self::$resolved[ $order_id ] );
+                    return;
+                }
+                foreach ( $groups as $group ) {
+                    if ( (float) $group['amount'] > 0 ) { // a deposit that resolves to 0 is not "required"
+                        Securehold_Payment_Method_Requirement::report_missing_payment_method( $sh_order, $group['group_key'] );
+                    }
+                }
+                return;
+            }
+        }
+
         foreach ( $groups as $group ) {
             if ( $group['timing'] === 'scheduled' ) {
+                if ( $group['scheduled_timestamp'] <= time() ) {
+                    // Same policy as the order-level Scheduled strategy
+                    // (PRO: "Trigger time passed, creating hold now"): a
+                    // trigger instant that is already behind us is never
+                    // parked as a stale 'scheduled' row waiting on cron — the
+                    // hold is created now, exactly as the cron callback would
+                    // (force path, which re-applies this group's own config).
+                    if ( function_exists( 'securehold_log' ) ) {
+                        securehold_log( 'Booking Integrations: scheduled trigger time already passed — creating hold now', array(
+                            'order_id'      => $order_id,
+                            'group_key'     => $group['group_key'],
+                            'scheduled_for' => gmdate( 'Y-m-d H:i:s', $group['scheduled_timestamp'] ),
+                        ), 'info' );
+                    }
+                    $scheduler->create_hold_for_order( $order_id, true, $group['group_key'] );
+                    continue;
+                }
                 self::schedule_group( $order_id, $group );
                 continue;
             }
@@ -191,6 +256,27 @@ class Securehold_Booking_Grouping_Policy {
             // securehold_create_hold_strategy filter.
             $scheduler->create_hold_for_order( $order_id, false, $group['group_key'] );
         }
+    }
+
+    /**
+     * The Hold Group this policy currently resolves for one group_key, freshly
+     * computed with today's rules, or null when it does not resolve (policy
+     * inactive, booking no longer active/ambiguous, zero amount...).
+     *
+     * @param int    $order_id
+     * @param string $group_key
+     * @return array|null  { group_key, booking, amount, currency, item_config, timing, ... }
+     */
+    public static function get_resolved_group( $order_id, $group_key ) {
+        if ( ! self::is_active_source() ) {
+            return null;
+        }
+        foreach ( self::ensure_resolved_groups( (int) $order_id ) as $group ) {
+            if ( $group['group_key'] === $group_key ) {
+                return $group;
+            }
+        }
+        return null;
     }
 
     /**
@@ -311,8 +397,8 @@ class Securehold_Booking_Grouping_Policy {
             // itself makes for a plain order-level per-item aggregation.
             $item_config = Securehold_Deposit_Computation_Service::resolve_item_config( $product_id, $order, $policy, $engine );
             $unit_amount = (float) $item_config['deposit_amount_resolved'];
-            $qty         = $item->get_quantity();
-            $amount      = $unit_amount * $qty;
+            $qty         = Securehold_Deposit_Computation_Service::effective_item_quantity( $order, $item );
+            $amount      = $unit_amount * Securehold_Deposit_Computation_Service::line_quantity_factor( $qty );
 
             if ( $amount <= 0 ) {
                 // Nothing to hold for this booking (excluded product, zero
@@ -405,7 +491,10 @@ class Securehold_Booking_Grouping_Policy {
         }
 
         try {
-            $base = new DateTime( $start_datetime );
+            // An offset-bearing string (what the provider adapter produces)
+            // keeps its own offset; the WordPress timezone is only the
+            // default for a naive string, never an implicit UTC.
+            $base = function_exists( 'wp_timezone' ) ? new DateTime( $start_datetime, wp_timezone() ) : new DateTime( $start_datetime );
         } catch ( \Exception $e ) {
             return null;
         }
@@ -462,7 +551,7 @@ class Securehold_Booking_Grouping_Policy {
                 $group['booking']->provider,
                 $group['booking']->booking_id
             ),
-            'metadata'          => self::build_metadata( $group['booking'] ),
+            'metadata'          => self::build_metadata( $group['booking'], $group['item_config'], $group['amount'] ),
             'created_at'        => current_time( 'mysql' ),
         ) );
 
@@ -475,10 +564,18 @@ class Securehold_Booking_Grouping_Policy {
      * Never read by grouping/amount/timing/capture logic — admin UI and
      * support only. No new DB column: reuses the existing dormant one.
      *
+     * With the group's resolved $item_config (and amount) it also freezes an
+     * 'applied_config' snapshot — the shape the deposit detail page reads for
+     * a Hold Group — so a group that is only Scheduled (no hold created yet,
+     * no order-level snapshot) shows ITS rule instead of the live Global
+     * fallback ("Immediate / Global").
+     *
      * @param Securehold_Normalized_Booking $booking
+     * @param array|null                    $item_config
+     * @param float|null                    $amount
      * @return array
      */
-    private static function build_metadata( Securehold_Normalized_Booking $booking ) {
+    public static function build_metadata( Securehold_Normalized_Booking $booking, $item_config = null, $amount = null ) {
         $metadata = array(
             'provider'      => $booking->provider,
             'booking_id'    => $booking->booking_id,
@@ -486,8 +583,34 @@ class Securehold_Booking_Grouping_Policy {
             'booking_start' => $booking->start_datetime, // display-only, admin UI (Phase 14)
         );
 
+        if ( 'booking_group' === $booking->kind ) {
+            $metadata['kind'] = 'booking_group';
+            if ( ! empty( $booking->metadata['booking_end'] ) ) {
+                $metadata['booking_end'] = $booking->metadata['booking_end'];
+            }
+        }
+
         if ( ! empty( $booking->metadata['booking_group_id'] ) ) {
             $metadata['booking_group_id'] = $booking->metadata['booking_group_id'];
+        }
+
+        if ( is_array( $item_config ) && ! empty( $item_config ) ) {
+            $resolved = null !== $amount ? round( (float) $amount, 2 ) : ( isset( $item_config['deposit_amount_resolved'] ) ? round( (float) $item_config['deposit_amount_resolved'], 2 ) : 0 );
+            $metadata['applied_config'] = array(
+                'aggregation_mode'        => 'booking',
+                'policy'                  => class_exists( 'Securehold_Config_Resolver' ) ? Securehold_Config_Resolver::get_active_policy() : 'priority_chain',
+                'source'                  => isset( $item_config['source'] ) ? $item_config['source'] : 'global',
+                'source_id'               => isset( $item_config['source_id'] ) ? $item_config['source_id'] : 0,
+                'source_label'            => isset( $item_config['source_label'] ) ? $item_config['source_label'] : '',
+                'timing'                  => isset( $item_config['timing'] ) ? $item_config['timing'] : 'immediate',
+                'deposit_amount'          => isset( $item_config['deposit_amount'] ) ? $item_config['deposit_amount'] : (string) $resolved,
+                'deposit_amount_resolved' => $resolved,
+                'delay_days'              => isset( $item_config['delay_days'] ) ? $item_config['delay_days'] : '',
+                'date_field_key'          => isset( $item_config['date_field_key'] ) ? $item_config['date_field_key'] : '',
+                'scheduled_days'          => isset( $item_config['scheduled_days'] ) ? $item_config['scheduled_days'] : '',
+                'scheduled_direction'     => isset( $item_config['scheduled_direction'] ) ? $item_config['scheduled_direction'] : '',
+                'trigger_status'          => isset( $item_config['trigger_status'] ) ? $item_config['trigger_status'] : '',
+            );
         }
 
         return $metadata;

@@ -601,6 +601,26 @@ class Securehold_Checkout
     // Removing this will break off-session holds when Layers 1-2 miss
     // =========================================================================
     /**
+     * True for a zero-total order whose card the Stripe gateway saved with a
+     * SetupIntent (no PaymentIntent exists). A paid order with no PaymentIntent
+     * is NOT matched: that stays a warning.
+     *
+     * @param WC_Order $order
+     * @return bool
+     */
+    private function order_saved_card_with_setup_intent($order)
+    {
+        if (!\is_object($order) || !\method_exists($order, 'get_total')) {
+            return \false;
+        }
+        if ((float) $order->get_total() > 0) {
+            return \false;
+        }
+        $setup_intent = (string) $order->get_meta('_stripe_setup_intent', \true);
+        $source_id = (string) $order->get_meta('_stripe_source_id', \true);
+        return '' !== $setup_intent && 0 === \strpos($setup_intent, 'seti_') || '' !== $source_id && 0 === \strpos($source_id, 'pm_');
+    }
+    /**
      * After payment completes, check if setup_future_usage was set.
      * If not, attempt to UPDATE the PaymentIntent via Stripe API.
      *
@@ -633,6 +653,14 @@ class Securehold_Checkout
             }
         }
         if (empty($intent_id) || \strpos($intent_id, 'pi_') !== 0) {
+            if ($this->order_saved_card_with_setup_intent($order)) {
+                // Zero-total order: the gateway saved the card with a SetupIntent, so
+                // there is no PaymentIntent to update. Expected, not a fault.
+                if (\function_exists('securehold_log')) {
+                    \securehold_log('[Layer3] Zero-total order saved with a SetupIntent — no PaymentIntent to update', array('order_id' => $order_id), 'info');
+                }
+                return;
+            }
             if (\function_exists('securehold_log')) {
                 \securehold_log('[Layer3] No PI found — cannot update SFU', array('order_id' => $order_id), 'warning');
             }
@@ -810,6 +838,16 @@ class Securehold_Checkout
             }
         }
         if (empty($intent_id) || \strpos($intent_id, 'pi_') !== 0) {
+            if ($this->order_saved_card_with_setup_intent($order)) {
+                // Zero-total order: card saved with a SetupIntent, no PaymentIntent by design.
+                if (\function_exists('securehold_log')) {
+                    \securehold_log('PI Diagnosis: zero-total order saved with a SetupIntent (no PaymentIntent expected)', array('order_id' => $order_id), 'info');
+                }
+                $order->update_meta_data('_securehold_pi_diagnosed', 'yes');
+                $order->update_meta_data('_securehold_pi_diagnosis_result', 'setup_intent');
+                $order->save();
+                return;
+            }
             if (\function_exists('securehold_log')) {
                 \securehold_log('PI Diagnosis: No PaymentIntent ID found on order', array('order_id' => $order_id), 'warning');
             }

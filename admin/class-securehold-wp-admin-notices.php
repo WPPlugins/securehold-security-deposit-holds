@@ -201,6 +201,9 @@ class Securehold_Admin_Notices {
                 <?php foreach ( $orders as $order ) :
                     $failure = $order->get_meta( '_securehold_hold_failed' );
                     $reason  = is_array( $failure ) && isset( $failure['code'] ) ? $failure['code'] : '';
+                    if ( 'no_payment_method' === $reason ) {
+                        $reason = __( 'deposit required but not secured: no reusable Stripe payment method', 'securehold-security-deposit-holds' );
+                    }
                     ?>
                     <li>
                         <a href="<?php echo esc_url( $order->get_edit_order_url() ); ?>">
