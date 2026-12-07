@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.6.0
+Stable tag: 3.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -244,6 +244,32 @@ This plugin can optionally send minimal pseudonymous usage data to secureholdwp.
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.7.0 =
+
+Corrects how security deposits are calculated and announced at checkout, and updates Settings > Integrations. Pairs with SecureHold PRO 1.2.0 (unchanged).
+
+**Deposit corrections**
+
+* Fixed (Booking Activities, mixed orders): products without a booking received no deposit although the checkout notice included them. They now get one additional hold on the order, calculated with your usual rules (Aggregation Mode, product, category and global amounts). Your customer sees it as a separate card authorization.
+* Fixed (Booking Activities): for a cart without any booking, the checkout notice added up every line even when your Aggregation Mode creates a single hold.
+* Fixed (Booking Activities): a product excluded from deposits no longer receives a booking hold.
+* Fixed (percentage deposits, all setups): the checkout notice showed the percentage figure as an amount ("20%" displayed as 20.00). It now shows that share of the cart total. Authorized amounts are calculated as before: each hold takes the percentage of the order total.
+* Orders that already have a hold are not changed. Products without a booking in mixed orders placed before 3.7.0 stay without a deposit.
+
+**Settings screens**
+
+* Improved: Booking Activities shows its setup status (not detected, PRO required, setup incomplete, settings configured) with a checklist read from your current settings, its logo and links to the documentation. "Settings configured" does not mean a deposit will be created: your rules, amounts and booking conditions still apply.
+* Improved: Grouping Source shows the state of Booking Activities (Not detected, Locked (PRO), Needs Multiple Hold Groups, Available, Selected but not active, Active).
+* Improved: the Booking and Rental Manager (MagePeople) card explains which amount applies under each resolution policy and links to the setup guide.
+* Fixed: the MagePeople card showed "Bridge active" even when Booking and Rental Manager was not detected.
+* Improved: the Scheduled strategy panel now says that no deposit is authorized when no date is found.
+
+**Known limits**
+
+* With a date-based trigger, a product without a date is not authorized: the order gets a note and the deposit is listed as failed.
+* Checkout Blocks: the notice is calculated when the page loads. With a percentage deposit it does not follow a coupon applied afterwards.
+* In a mixed order, refunding only a product without a booking does not change its hold: release it manually.
 
 = 3.6.0 =
 

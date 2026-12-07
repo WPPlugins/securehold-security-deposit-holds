@@ -53,6 +53,10 @@ $sh_date_provider = class_exists( 'Securehold_Integrations_Registry' ) ? Secureh
         <li><strong><?php esc_html_e( 'Custom table', 'securehold-security-deposit-holds' ); ?></strong> &mdash; <?php esc_html_e( 'third-party plugin tables', 'securehold-security-deposit-holds' ); ?></li>
         <li><strong><?php esc_html_e( 'Developer filter', 'securehold-security-deposit-holds' ); ?></strong> &mdash; <code>securehold_resolve_scheduled_date</code></li>
     </ol>
+    <p class="sh-resolution-chain-desc">
+        <strong><?php esc_html_e( 'When no date is found, no deposit is authorized: the order gets a note and the deposit is listed as failed.', 'securehold-security-deposit-holds' ); ?></strong>
+        <?php esc_html_e( 'Give products without a date a product or category rule with another trigger. With Per-Item Aggregated, each of them needs one. With Highest Deposit Wins, that rule must also have the higher amount. Check with a test order.', 'securehold-security-deposit-holds' ); ?>
+    </p>
     <p class="sh-resolution-chain-hint">
         <?php esc_html_e( 'Use the "Inspect Order Meta Keys" tool in Settings to discover available keys for a real order.', 'securehold-security-deposit-holds' ); ?>
     </p>

@@ -325,6 +325,14 @@ class Securehold_Deposit_Computation_Service {
 
         $mode = get_option( 'securehold_aggregation_mode', 'per_order' );
 
+        // Booking Activities as Grouping Source: only booking lines get their
+        // own Hold; the other lines keep following the usual order rules.
+        if ( class_exists( 'Securehold_Multi_Hold' ) && class_exists( 'Securehold_Booking_Grouping_Policy' )
+            && Securehold_Multi_Hold::may_create_multiple_groups()
+            && Securehold_Multi_Hold::is_active_grouping_source( Securehold_Booking_Grouping_Policy::POLICY_KEY ) ) {
+            return self::compute_for_cart_bookings( $cart_items, $mode );
+        }
+
         // Booking Multi-Hold ("one booking = one security deposit") creates
         // one hold per line item at order time — each resolving its own
         // Product/Category/Global config via resolve_item_config(), the same
@@ -340,6 +348,53 @@ class Securehold_Deposit_Computation_Service {
         }
 
         return self::compute_for_cart_per_order( $cart_items );
+    }
+
+    /**
+     * Cart preview when Booking Activities is the Grouping Source. Mirrors
+     * Securehold_Booking_Grouping_Policy: one amount per booking line, plus the
+     * usual Aggregation Mode result for the lines without a booking.
+     *
+     * @since 3.7.0
+     * @param array  $cart_items
+     * @param string $mode Aggregation Mode.
+     * @return array
+     */
+    private static function compute_for_cart_bookings( $cart_items, $mode ) {
+        $usual = function ( $items ) use ( $mode ) {
+            return 'per_item_aggregated' === $mode
+                ? self::compute_for_cart_per_item( $items )
+                : self::compute_for_cart_per_order( $items );
+        };
+
+        $booked   = array();
+        $ordinary = array();
+        foreach ( $cart_items as $key => $cart_item ) {
+            $raw      = isset( $cart_item['_bookacti_options']['bookings'] ) ? $cart_item['_bookacti_options']['bookings'] : array();
+            $bookings = is_string( $raw ) ? json_decode( $raw, true ) : $raw;
+            $count    = is_array( $bookings ) ? count( $bookings ) : 0;
+            if ( $count > 1 ) {
+                // Several bookings on one line: the order falls back to a single hold.
+                return $usual( $cart_items );
+            }
+            if ( 1 === $count ) {
+                $booked[ $key ] = $cart_item;
+            } else {
+                $ordinary[ $key ] = $cart_item;
+            }
+        }
+
+        if ( empty( $booked ) ) {
+            return $usual( $cart_items );
+        }
+
+        $result = self::compute_for_cart_per_item( $booked );
+        if ( ! empty( $ordinary ) ) {
+            $rest                   = $usual( $ordinary );
+            $result['total_amount'] += $rest['total_amount'];
+            $result['has_hold']      = $result['has_hold'] || $rest['has_hold'];
+        }
+        return $result;
     }
 
     /**
@@ -406,6 +461,7 @@ class Securehold_Deposit_Computation_Service {
                     $prio   = isset( $strategy_priority[ $config['timing'] ] ) ? $strategy_priority[ $config['timing'] ] : 99;
                     $product_candidates[] = array(
                         'amount'       => $amount,
+                        'raw'          => isset( $config['deposit_amount'] ) ? $config['deposit_amount'] : '',
                         'prio'         => $prio,
                         'product_id'   => $product_id,
                         'timing'       => isset( $config['timing'] ) ? $config['timing'] : 'immediate',
@@ -428,7 +484,7 @@ class Securehold_Deposit_Computation_Service {
                     if ( $best['amount'] > 0 ) {
                         return array(
                             'aggregation_mode' => 'per_order',
-                            'total_amount'     => $best['amount'],
+                            'total_amount'     => self::preview_amount( $best['raw'], $best['amount'] ),
                             'has_hold'         => true,
                             'source'           => 'product_rule',
                             'source_label'     => $best['source_label'],
@@ -452,7 +508,7 @@ class Securehold_Deposit_Computation_Service {
                     if ( $amount > 0 ) {
                         return array(
                             'aggregation_mode' => 'per_order',
-                            'total_amount'     => $amount,
+                            'total_amount'     => self::preview_amount( isset( $config['deposit_amount'] ) ? $config['deposit_amount'] : '', $amount ),
                             'has_hold'         => true,
                             'source'           => 'product_rule',
                             'source_label'     => isset( $config['source_label'] ) ? $config['source_label'] : '',
@@ -593,7 +649,7 @@ class Securehold_Deposit_Computation_Service {
                         $label = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $winner_tid;
                         return array(
                             'aggregation_mode' => 'per_order',
-                            'total_amount'     => $amount,
+                            'total_amount'     => self::preview_amount( isset( $winner_settings['deposit_amount'] ) ? $winner_settings['deposit_amount'] : '', $amount ),
                             'has_hold'         => true,
                             'source'           => 'category_rule',
                             'source_label'     => $label,
@@ -612,7 +668,7 @@ class Securehold_Deposit_Computation_Service {
         if ( $global_amount > 0 ) {
             return array(
                 'aggregation_mode' => 'per_order',
-                'total_amount'     => $global_amount,
+                'total_amount'     => self::preview_amount( $global_raw, $global_amount ),
                 'has_hold'         => true,
                 'source'           => 'global',
                 'source_label'     => 'Global',
@@ -640,6 +696,7 @@ class Securehold_Deposit_Computation_Service {
      */
     private static function compute_for_cart_hdw( $cart_items, $strategy_priority, $type_priority ) {
         $best_amount = -1;
+        $best_raw    = '';
         $best_prio   = PHP_INT_MAX;
         $best_type   = PHP_INT_MAX;
         $best_id     = PHP_INT_MAX;
@@ -672,6 +729,7 @@ class Securehold_Deposit_Computation_Service {
                     $best_prio   = $prio;
                     $best_type   = $tp;
                     $best_id     = $product_id;
+                    $best_raw    = isset( $config['deposit_amount'] ) ? $config['deposit_amount'] : '';
                     $best_source = 'product_rule';
                     $best_label  = isset( $config['source_label'] ) ? $config['source_label'] : '';
                     $best_timing = $strat;
@@ -711,6 +769,7 @@ class Securehold_Deposit_Computation_Service {
                             $best_prio   = $prio;
                             $best_type   = $tp;
                             $best_id     = (int) $tid;
+                            $best_raw    = $raw;
                             $best_source = 'category_rule';
                             $term        = get_term( $tid, 'product_cat' );
                             $best_label  = ( $term && ! is_wp_error( $term ) ) ? $term->name : '#' . $tid;
@@ -730,6 +789,7 @@ class Securehold_Deposit_Computation_Service {
 
         if ( self::hdw_is_better( $global_amount, $global_prio, $global_tp, 0, $best_amount, $best_prio, $best_type, $best_id ) ) {
             $best_amount = $global_amount;
+            $best_raw    = $global_raw;
             $best_source = 'global';
             $best_label  = 'Global';
             $best_timing = $global_strat;
@@ -738,7 +798,7 @@ class Securehold_Deposit_Computation_Service {
         if ( $best_amount > 0 ) {
             return array(
                 'aggregation_mode' => 'per_order',
-                'total_amount'     => $best_amount,
+                'total_amount'     => self::preview_amount( $best_raw, $best_amount ),
                 'has_hold'         => true,
                 'source'           => $best_source,
                 'source_label'     => $best_label,
@@ -802,7 +862,10 @@ class Securehold_Deposit_Computation_Service {
             // Policy-aware resolution — same path as the order engine.
             // null order → percentages fall back to face value via extract_display_amount().
             $item_config  = self::resolve_item_config( $product_id, null, $policy, $engine );
-            $item_amount  = self::extract_display_amount( $item_config );
+            $item_amount  = self::preview_amount(
+                isset( $item_config['deposit_amount'] ) ? $item_config['deposit_amount'] : '',
+                self::extract_display_amount( $item_config )
+            );
             $contribution = $item_amount * self::line_quantity_factor( $qty );
 
             if ( $item_amount > 0 ) {
@@ -1304,6 +1367,29 @@ class Securehold_Deposit_Computation_Service {
             return ( $order_total * $percent ) / 100;
         }
         return (float) $raw_amount;
+    }
+
+    /**
+     * Amount shown at checkout for the winning value. A percentage is a share
+     * of the cart total, exactly as the order engine takes it of the order
+     * total. Rule selection keeps comparing the raw figures on both sides, so
+     * this is applied to the result only.
+     *
+     * @since 3.7.0
+     * @param string $raw  Configured value, "150" or "20%".
+     * @param float  $face Value to keep when it is not a percentage.
+     * @return float
+     */
+    private static function preview_amount( $raw, $face ) {
+        if ( self::$zero_total_context || false === strpos( (string) $raw, '%' ) ) {
+            return $face;
+        }
+        $woocommerce = function_exists( 'WC' ) ? WC() : null;
+        $total       = ( $woocommerce && ! empty( $woocommerce->cart ) ) ? (float) $woocommerce->cart->get_total( 'edit' ) : 0;
+        if ( $total <= 0 ) {
+            return $face; // No cart to take a share of.
+        }
+        return $total * (float) str_replace( '%', '', trim( (string) $raw ) ) / 100;
     }
 
     /**

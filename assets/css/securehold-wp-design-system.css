@@ -4153,3 +4153,36 @@ button[name="securehold_tool_action"] .dashicons {
     padding: 1.25rem 1rem 0.75rem;
 }
 
+
+/* =====================================================
+   Settings > Integrations cards
+   ===================================================== */
+.sh-integrations-body { padding: 2rem; }
+.sh-rule-option.sh-integration { flex-direction: column; align-items: stretch; gap: 0; margin-bottom: 1.25rem; }
+.sh-integration__head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 0.75rem; }
+.sh-integration__head > div { flex: 1 1 16rem; min-width: 0; }
+.sh-integration__head .description { margin-top: 4px; }
+.sh-integration__name { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 0.5rem; }
+.sh-integration__logo { display: block; width: 170px; max-width: 100%; height: auto; }
+.sh-integration__facts { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; margin-top: 10px; font-size: 12px; color: var(--sh-gray-600, #4b5563); }
+.sh-integration__dot { display: inline-block; flex: none; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #cbd5e1; }
+.sh-integration__dot--ok { background: #10b981; }
+.sh-integration__dot--todo { background: #f59e0b; }
+.sh-integration__dot--blocked { background: #ef4444; }
+.sh-integration__checklist { margin-top: 12px; padding: 0.75rem 0.875rem; border: 1px solid var(--sh-gray-200, #e5e7eb); border-radius: var(--sh-radius-md, 0.5rem); background: var(--sh-gray-50, #f9fafb); }
+.sh-integration__checklist-title { font-size: 11px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--sh-gray-600, #4b5563); }
+.sh-integration__checklist-title small { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--sh-gray-500, #6b7280); }
+.sh-integration__checklist ul { margin: 0.5rem 0 0; }
+.sh-integration__checklist li { display: flex; align-items: center; flex-wrap: wrap; margin: 0; padding: 3px 0; }
+.sh-integration__checklist li .sh-integration__dot { margin-right: 10px; }
+.sh-integration__value { margin-left: auto; padding-left: 0.75rem; font-size: 12px; color: var(--sh-gray-500, #6b7280); }
+.sh-integration__note { margin: 12px 0 0; padding: 0.625rem 0.875rem; border-left: 3px solid; }
+.sh-integration__note--info { border-color: #2563eb; background: #eff6ff; color: #1e40af; }
+.sh-integration__note--warning { border-color: #f59e0b; background: #fffbeb; color: #92400e; }
+.sh-integration__note--success { border-color: #10b981; background: #ecfdf5; color: #065f46; }
+.sh-integration__links { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 12px; }
+.sh-integration__independence { margin: 10px 0 0; font-size: 12px; color: var(--sh-gray-500, #6b7280); }
+@media (max-width: 782px) {
+    .sh-integrations-body { padding: 1rem; }
+    .sh-integration__links .sh-btn { justify-content: center; }
+}

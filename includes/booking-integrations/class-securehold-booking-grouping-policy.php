@@ -47,6 +47,17 @@ class Securehold_Booking_Grouping_Policy {
     private static $resolved = array();
 
     /**
+     * Order meta: ids of the order items that carry NO booking, and are covered
+     * by the order's default Hold (group_key = null) next to the booking Hold
+     * Groups. Written once, before the order has any hold, so an order that
+     * already had holds (placed before 3.7.0) never gains a new one.
+     */
+    const ORDINARY_ITEMS_META = '_securehold_booking_ordinary_items';
+
+    /** Orders whose booking lines were resolved line by line (no fallback). */
+    private static $split = array();
+
+    /**
      * Wire every extension point this policy uses. Called once from plugin
      * bootstrap. Every hook registered here is inert unless
      * Securehold_Multi_Hold::may_create_multiple_groups() is true.
@@ -91,6 +102,12 @@ class Securehold_Booking_Grouping_Policy {
         }
         self::maybe_create_hold_groups( $order_id );
 
+        // Mixed order: booking lines have their own Hold Groups, the default
+        // hold covers the remaining lines (see maybe_override_config()).
+        if ( ! empty( self::ordinary_item_ids( (int) $order_id ) ) ) {
+            return $skip;
+        }
+
         if ( ! empty( self::$resolved[ (int) $order_id ] ) ) {
             return true;
         }
@@ -103,6 +120,11 @@ class Securehold_Booking_Grouping_Policy {
         if ( class_exists( 'Securehold_Multi_Hold' ) && Securehold_Multi_Hold::may_create_multiple_groups() && class_exists( 'Securehold_Booking_Integration_Manager' ) ) {
             $all = Securehold_Booking_Integration_Manager::get_bookings_for_order( (int) $order_id );
             if ( ! empty( $all ) && empty( array_filter( $all, function ( $b ) { return $b->is_active(); } ) ) ) {
+                // Cancelled bookings leave the other products of the order
+                // without any booking Hold Group: they keep their deposit.
+                if ( self::remember_ordinary_items( (int) $order_id, $all ) ) {
+                    return $skip;
+                }
                 if ( function_exists( 'securehold_log' ) ) {
                     securehold_log( 'Booking Integrations: every booking of this order is cancelled — default hold not created', array( 'order_id' => (int) $order_id ), 'info' );
                 }
@@ -133,7 +155,13 @@ class Securehold_Booking_Grouping_Policy {
      * @return array
      */
     public static function maybe_override_config( $config, $order, $group_key ) {
-        if ( $group_key === null || ! $order || ! self::is_active_source() ) {
+        if ( $group_key === null ) {
+            // Deliberately independent of the current Grouping Source: a
+            // scheduled default hold must not start charging the booking lines
+            // because the setting changed after the order was placed.
+            return $order ? self::config_for_ordinary_items( $config, $order ) : $config;
+        }
+        if ( ! $order || ! self::is_active_source() ) {
             return $config;
         }
 
@@ -195,6 +223,9 @@ class Securehold_Booking_Grouping_Policy {
 
         $groups = self::ensure_resolved_groups( $order_id );
 
+        if ( ! empty( self::$split[ $order_id ] ) ) {
+            self::remember_ordinary_items( $order_id, Securehold_Booking_Integration_Manager::get_bookings_for_order( $order_id ) );
+        }
         if ( empty( $groups ) ) {
             return; // nothing resolved — order falls through to the untouched default single-hold path
         }
@@ -395,6 +426,10 @@ class Securehold_Booking_Grouping_Policy {
             // The ONE reuse point of the existing Rule Engine — never a
             // second implementation. Same call compute_per_item_aggregated()
             // itself makes for a plain order-level per-item aggregation.
+            if ( method_exists( 'Securehold_Deposit_Computation_Service', 'is_product_excluded' ) && Securehold_Deposit_Computation_Service::is_product_excluded( $product_id ) ) {
+                continue;
+            }
+
             $item_config = Securehold_Deposit_Computation_Service::resolve_item_config( $product_id, $order, $policy, $engine );
             $unit_amount = (float) $item_config['deposit_amount_resolved'];
             $qty         = Securehold_Deposit_Computation_Service::effective_item_quantity( $order, $item );
@@ -466,7 +501,98 @@ class Securehold_Booking_Grouping_Policy {
             }
         }
 
+        self::$split[ $order_id ] = true;
         return $groups;
+    }
+
+    /**
+     * @param int $order_id
+     * @return int[] Order item ids covered by the default hold of a mixed order.
+     */
+    private static function ordinary_item_ids( $order_id ) {
+        $order = function_exists( 'wc_get_order' ) ? wc_get_order( (int) $order_id ) : null;
+        if ( ! $order || ! method_exists( $order, 'get_meta' ) ) {
+            return array();
+        }
+        $ids = $order->get_meta( self::ORDINARY_ITEMS_META );
+        return is_array( $ids ) ? array_map( 'intval', $ids ) : array();
+    }
+
+    /**
+     * Store the order items that no booking (active or cancelled) is attached
+     * to and that are not excluded from deposits.
+     *
+     * @param int                             $order_id
+     * @param Securehold_Normalized_Booking[] $all_bookings
+     * @return bool True when the order has ordinary lines to cover.
+     */
+    private static function remember_ordinary_items( $order_id, array $all_bookings ) {
+        if ( ! empty( self::ordinary_item_ids( $order_id ) ) ) {
+            return true;
+        }
+        $order = wc_get_order( $order_id );
+        // An order that already has holds was handled before: never add one.
+        if ( ! $order || ! method_exists( $order, 'get_meta' ) || ! class_exists( 'SecureHold_DB' ) || ! empty( SecureHold_DB::get_holds_for_order( $order_id ) ) ) {
+            return false;
+        }
+        if ( ! class_exists( 'Securehold_Deposit_Computation_Service' ) && defined( 'SECUREHOLD_PLUGIN_DIR' ) ) {
+            require_once SECUREHOLD_PLUGIN_DIR . 'includes/services/class-securehold-wp-computation-service.php';
+        }
+
+        $booked = array();
+        foreach ( $all_bookings as $booking ) {
+            $booked[ (int) $booking->order_item_id ] = true;
+        }
+
+        $ids = array();
+        foreach ( $order->get_items() as $item_id => $item ) {
+            $product_id = method_exists( $item, 'get_product_id' ) ? (int) $item->get_product_id() : 0;
+            if ( ! $product_id || isset( $booked[ (int) $item_id ] )
+                || ( method_exists( 'Securehold_Deposit_Computation_Service', 'is_product_excluded' ) && Securehold_Deposit_Computation_Service::is_product_excluded( $product_id ) ) ) {
+                continue;
+            }
+            $ids[] = (int) $item_id;
+        }
+        if ( empty( $ids ) ) {
+            return false;
+        }
+
+        $order->update_meta_data( self::ORDINARY_ITEMS_META, $ids );
+        $order->save();
+        return true;
+    }
+
+    /**
+     * The usual order computation (Aggregation Mode, product, category and
+     * global rules), restricted to the ordinary lines of a mixed order.
+     *
+     * @param array    $config Whole-order configuration.
+     * @param WC_Order $order
+     * @return array
+     */
+    private static function config_for_ordinary_items( array $config, $order ) {
+        $ids = self::ordinary_item_ids( $order->get_id() );
+        if ( empty( $ids ) || ! class_exists( 'Securehold_Deposit_Computation_Service' ) ) {
+            return $config;
+        }
+
+        $order_id = (int) $order->get_id();
+        $keep     = array_flip( $ids );
+        $restrict = function ( $items, $filtered_order ) use ( $order_id, $keep ) {
+            if ( (int) $filtered_order->get_id() !== $order_id ) {
+                return $items;
+            }
+            return array_filter( $items, function ( $item, $item_id ) use ( $keep ) {
+                return ! method_exists( $item, 'get_product_id' ) || isset( $keep[ (int) $item_id ] );
+            }, ARRAY_FILTER_USE_BOTH );
+        };
+
+        add_filter( 'woocommerce_order_get_items', $restrict, 10, 2 );
+        try {
+            return Securehold_Deposit_Computation_Service::compute( $order );
+        } finally {
+            remove_filter( 'woocommerce_order_get_items', $restrict, 10 );
+        }
     }
 
     /**
