@@ -1372,7 +1372,7 @@ class Securehold_Scheduler {
 
         if ( function_exists( 'securehold_log' ) ) {
             securehold_log( 'Scheduler: Reclaimed stale hold lock', array(
-                'order_id'   => $order_id,
+                'lock_key'   => $lock_key,
                 'expired_at' => $expires_at,
                 'ttl'        => self::HOLD_LOCK_TTL,
             ), 'warning' );

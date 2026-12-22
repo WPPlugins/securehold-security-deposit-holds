@@ -4,7 +4,7 @@ Tags: stripe, woocommerce, security deposit, pre-authorization, rental
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 3.7.0
+Stable tag: 3.7.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -244,6 +244,20 @@ This plugin can optionally send minimal pseudonymous usage data to secureholdwp.
 When the plugin is deactivated, an optional feedback form appears in the WordPress admin. If the form is submitted, the following data is sent by email to support@secureholdwp.com: site URL, plugin version, deactivation reason, and any additional details provided. Submission is entirely optional. Clicking "Skip and Deactivate" deactivates the plugin without sending any data.
 
 == Changelog ==
+
+= 3.7.1 =
+
+Fixes the recovery of a security deposit when a failed order is paid again. Pairs with SecureHold PRO 1.2.0 (unchanged).
+
+* Fixed (since 3.6.0): when a payment failed and the customer then paid the order from its "Pay" link, the scheduled or pending security deposit was not created again. It is now re-created once, with the configuration already applied to the order.
+* Changed: the deposit is re-created only when the payment gateway confirms a new payment (a completed payment, or a new transaction recorded by a gateway that only authorizes). Moving a failed order to Processing, Completed or On hold by hand no longer re-creates it. An order note says so.
+* The deposit stays cancelled when the order was cancelled, when the order (or, for a per-line Hold Group, that line) is fully refunded, when a booking integration reports the booking as cancelled, or when the group already has another hold.
+* Moving an order to the trash and restoring it leaves its security deposit unchanged.
+* Fixed: after such a recovery, the order kept reporting the deposit as cancelled in exports and diagnostics.
+* Fixed: a PHP warning in the log entry written when an expired hold lock is taken over.
+* Fixed (Multiple Hold Groups): switching the Hold Structure between "Single Hold per Order" and "Multiple Hold Groups" could place a second authorization on the customer's card for an order that already had its deposit (a later status change, scheduled trigger or retry created the deposit of the other structure). An order now keeps the structure of its first deposit. Applies to every grouping source, including WooCommerce order items with SecureHold PRO 1.2.0.
+* Fixed (Booking Activities): a deposit retry scheduled before a booking was cancelled no longer creates a deposit for that booking.
+* Orders affected before this update are not repaired automatically. A read-only diagnostic tool is available from SecureHold support to help identify potentially affected orders.
 
 = 3.7.0 =
 

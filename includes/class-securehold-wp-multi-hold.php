@@ -180,4 +180,159 @@ class Securehold_Multi_Hold {
             && self::has_grouping_policy()
             && securehold_feature_enabled( 'multi_hold_groups' );
     }
+
+    /**
+     * Order meta of a booking order whose ordinary products keep the default
+     * hold next to the booking Hold Groups (Booking Integrations).
+     */
+    const ORDINARY_ITEMS_META = '_securehold_booking_ordinary_items';
+
+    /**
+     * Registers the Hold Structure guard on the automatic-creation veto.
+     *
+     * @since 3.7.1
+     * @return void
+     */
+    public static function register_structure_guard() {
+        add_filter( 'securehold_block_automatic_hold', array( __CLASS__, 'block_structure_change' ), 30, 3 );
+        add_filter( 'securehold_skip_default_hold_group', array( __CLASS__, 'keep_single_hold' ), 99, 2 );
+    }
+
+    /**
+     * Oldest row of each kind for an order, 'failed' rows left out.
+     *
+     * @param int $order_id
+     * @return array{0:int|null,1:int|null} [ first default row id, first Hold Group row id ]
+     */
+    private static function first_rows( $order_id ) {
+        $first_default = null;
+        $first_group   = null;
+        if ( ! class_exists( 'SecureHold_DB' ) || ! method_exists( 'SecureHold_DB', 'get_holds_for_order' ) ) {
+            return array( null, null );
+        }
+        foreach ( (array) SecureHold_DB::get_holds_for_order( (int) $order_id ) as $row ) {
+            if ( isset( $row->status ) && 'failed' === (string) $row->status ) {
+                continue;
+            }
+            $id = isset( $row->id ) ? (int) $row->id : 0;
+            if ( '' === ( isset( $row->group_key ) ? (string) $row->group_key : '' ) ) {
+                $first_default = ( null === $first_default ) ? $id : min( $first_default, $id );
+            } else {
+                $first_group = ( null === $first_group ) ? $id : min( $first_group, $id );
+            }
+        }
+        return array( $first_default, $first_group );
+    }
+
+    /**
+     * A grouping policy activated after an order got its default hold must not
+     * skip that hold (filter securehold_skip_default_hold_group, after every
+     * policy): the Hold Groups it would create instead are vetoed by
+     * block_structure_change(), and the order would end up with no deposit
+     * (e.g. a Delayed / Scheduled single hold whose trigger runs after the
+     * switch to Multiple Hold Groups).
+     *
+     * @since 3.7.1
+     * @param bool $skip
+     * @param int  $order_id
+     * @return bool
+     */
+    public static function keep_single_hold( $skip = false, $order_id = 0 ) {
+        if ( ! $skip ) {
+            return $skip;
+        }
+        list( $first_default, $first_group ) = self::first_rows( $order_id );
+        if ( null !== $first_default && ( null === $first_group || $first_default < $first_group ) ) {
+            if ( function_exists( 'securehold_log' ) ) {
+                securehold_log( 'Hold Structure guard: this order keeps its single hold', array( 'order_id' => (int) $order_id ), 'info' );
+            }
+            return false;
+        }
+        return $skip;
+    }
+
+    /**
+     * Hold Structure guard for AUTOMATIC creation (filter
+     * securehold_block_automatic_hold). An order keeps the structure it was
+     * first given a deposit under, whatever the store's current Hold
+     * Structure or Grouping Source:
+     * - default hold (group_key null): vetoed when the order's oldest row
+     *   (any status but 'failed') is a Hold Group row;
+     * - a Hold Group: vetoed when the order's oldest row (any status but
+     *   'failed') is a default hold row.
+     * A Hold Group placeholder written after the switch (PRO order items,
+     * Scheduled / Delayed) is vetoed at its trigger and stays 'scheduled'
+     * without any Stripe call; the order's own default hold still runs.
+     * Without it, switching between a single hold and Multiple Hold Groups
+     * let a later hook (status change, scheduled trigger, missing data retry)
+     * place a second authorization on the customer's card, whatever the
+     * grouping policy (Booking Activities, WooCommerce order items, ...).
+     *
+     * Never vetoed: a booking order with ordinary products (both kinds are
+     * expected there), an administrator's "Recreate Hold" for that group, and
+     * the administrator's own "Create hold" (the scheduler does not ask this
+     * filter for it). 'failed' rows never held money and are ignored.
+     *
+     * @since 3.7.1
+     * @param bool        $blocked
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return bool
+     */
+    public static function block_structure_change( $blocked = false, $order_id = 0, $group_key = null ) {
+        if ( $blocked || ! class_exists( 'SecureHold_DB' ) || ! method_exists( 'SecureHold_DB', 'get_holds_for_order' ) ) {
+            return $blocked;
+        }
+        $rows = (array) SecureHold_DB::get_holds_for_order( (int) $order_id );
+        if ( empty( $rows ) ) {
+            return $blocked;
+        }
+
+        $target        = ( null === $group_key ) ? '' : (string) $group_key;
+        $first_default = null;
+        $first_group   = null;
+        $own_latest    = null;
+        foreach ( $rows as $row ) {
+            $key    = isset( $row->group_key ) ? (string) $row->group_key : '';
+            $id     = isset( $row->id ) ? (int) $row->id : 0;
+            $status = isset( $row->status ) ? (string) $row->status : '';
+            if ( '' !== $target && $key === $target && ( null === $own_latest || $id > (int) $own_latest->id ) ) {
+                $own_latest = $row;
+            }
+            if ( 'failed' === $status ) {
+                continue;
+            }
+            if ( '' === $key ) {
+                $first_default = ( null === $first_default ) ? $id : min( $first_default, $id );
+            } else {
+                $first_group = ( null === $first_group ) ? $id : min( $first_group, $id );
+            }
+        }
+
+        if ( '' === $target ) {
+            $veto = ( null !== $first_group && ( null === $first_default || $first_group < $first_default ) );
+        } else {
+            if ( $own_latest && 'pending' === ( isset( $own_latest->status ) ? $own_latest->status : '' )
+                && 0 === strpos( (string) ( isset( $own_latest->intent_id ) ? $own_latest->intent_id : '' ), 'recreate_' ) ) {
+                return $blocked;
+            }
+            $veto = ( null !== $first_default && ( null === $first_group || $first_default < $first_group ) );
+        }
+        if ( ! $veto ) {
+            return $blocked;
+        }
+
+        $order = function_exists( 'wc_get_order' ) ? wc_get_order( (int) $order_id ) : null;
+        if ( $order && method_exists( $order, 'get_meta' ) && ! empty( $order->get_meta( self::ORDINARY_ITEMS_META ) ) ) {
+            return $blocked;
+        }
+
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Hold Structure guard: this order already has a deposit under another Hold Structure — automatic creation skipped', array(
+                'order_id'  => (int) $order_id,
+                'group_key' => $group_key,
+            ), 'info' );
+        }
+        return true;
+    }
 }

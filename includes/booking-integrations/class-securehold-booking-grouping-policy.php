@@ -68,6 +68,8 @@ class Securehold_Booking_Grouping_Policy {
         add_filter( 'securehold_multi_hold_grouping_policies', array( __CLASS__, 'declare_policy' ) );
         add_filter( 'securehold_skip_default_hold_group', array( __CLASS__, 'maybe_skip_default' ), 10, 2 );
         add_filter( 'securehold_resolve_hold_config', array( __CLASS__, 'maybe_override_config' ), 10, 3 );
+        // @since 3.7.1: a known, cancelled booking never gets an automatic deposit.
+        add_filter( 'securehold_block_automatic_hold', array( __CLASS__, 'block_cancelled_booking' ), 15, 3 );
 
         // Same WooCommerce events Securehold_Core wires the engine's default
         // (group_key = null) hold creation to, at an earlier priority so a
@@ -79,6 +81,41 @@ class Securehold_Booking_Grouping_Policy {
         add_action( 'woocommerce_order_status_changed', array( __CLASS__, 'maybe_create_hold_groups' ), 5, 1 );
     }
 
+    /**
+     * Veto for an automatic creation of a booking Hold Group whose booking is
+     * known to Booking Integrations and cancelled. Covers a retry scheduled
+     * BEFORE the cancellation (missing Stripe data fallback) on a group the
+     * cancellation leaves untouched ('failed' rows are never modified): without
+     * the group in the resolved bookings, such a retry would fall back to the
+     * order-wide configuration. The admin's manual creation is not affected
+     * (the scheduler bypasses the veto for it), nor is "Re-create", which
+     * requires the booking to be active again.
+     *
+     * @since 3.7.1
+     * @param bool        $blocked
+     * @param int         $order_id
+     * @param string|null $group_key
+     * @return bool
+     */
+    public static function block_cancelled_booking( $blocked = false, $order_id = 0, $group_key = null ) {
+        if ( $blocked || ! is_string( $group_key ) || 0 !== strpos( $group_key, 'bk' ) || ! self::is_active_source() ) {
+            return $blocked;
+        }
+        if ( ! class_exists( 'Securehold_Booking_Integration_Manager' ) ) {
+            return $blocked;
+        }
+        foreach ( Securehold_Booking_Integration_Manager::get_bookings_for_order( (int) $order_id ) as $booking ) {
+            if ( $booking->group_key() === $group_key ) {
+                return $booking->is_active() ? $blocked : true;
+            }
+        }
+        return $blocked;
+    }
+
+    /**
+     * @param array $policies
+     * @return array
+     */
     /**
      * @param array $policies
      * @return array
@@ -336,10 +373,58 @@ class Securehold_Booking_Grouping_Policy {
             return array();
         }
 
+        // An order already handled as a single hold keeps it (@since 3.7.1).
+        if ( self::handled_as_single_hold( $order_id ) ) {
+            self::$resolved[ $order_id ] = null;
+            return array();
+        }
+
         $groups = self::resolve_groups_for_order( $order_id );
         self::$resolved[ $order_id ] = $groups;
 
         return $groups;
+    }
+
+    /**
+     * True when this order already has a deposit of its own (default group,
+     * any status but 'failed') and no Hold Group of this policy: it was placed
+     * or processed while the store used a single hold, or before this grouping
+     * source was chosen. Such an order keeps its single hold. Without this, a
+     * later hook on the order (status change, scheduled trigger, missing data
+     * retry) would create one Hold Group per booking NEXT TO the existing
+     * deposit: a second authorization on the customer's card.
+     * A Multiple Hold Groups order with ordinary products also has a default
+     * row, but always with its booking groups or the ordinary items meta.
+     *
+     * @since 3.7.1
+     * @param int $order_id
+     * @return bool
+     */
+    private static function handled_as_single_hold( $order_id ) {
+        if ( ! class_exists( 'SecureHold_DB' ) || ! method_exists( 'SecureHold_DB', 'get_holds_for_order' ) ) {
+            return false;
+        }
+        $has_default = false;
+        foreach ( (array) SecureHold_DB::get_holds_for_order( (int) $order_id ) as $row ) {
+            $group_key = isset( $row->group_key ) ? (string) $row->group_key : '';
+            if ( '' !== $group_key ) {
+                return false; // a Hold Group already exists: not a single hold order
+            }
+            if ( isset( $row->status ) && 'failed' !== $row->status ) {
+                $has_default = true;
+            }
+        }
+        if ( ! $has_default ) {
+            return false;
+        }
+        $order = function_exists( 'wc_get_order' ) ? wc_get_order( (int) $order_id ) : null;
+        if ( $order && method_exists( $order, 'get_meta' ) && ! empty( $order->get_meta( self::ORDINARY_ITEMS_META ) ) ) {
+            return false;
+        }
+        if ( function_exists( 'securehold_log' ) ) {
+            securehold_log( 'Booking Integrations: order already handled as a single hold — no Hold Group created', array( 'order_id' => (int) $order_id ), 'info' );
+        }
+        return true;
     }
 
     /**
